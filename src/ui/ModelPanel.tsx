@@ -56,11 +56,15 @@ function memoryLabel(model: ModelState): string {
  */
 export function ModelPanel({
   busy,
+  working,
+  setWorking,
   supported,
   refresh,
   onNote,
 }: {
   busy: boolean
+  working: boolean
+  setWorking: (working: boolean) => void
   /** The tab's WebGPU verdict; undefined until it has been asked. */
   supported: boolean | undefined
   /** Changes when the panel is disclosed again; the cached-file count is re-read. */
@@ -69,7 +73,6 @@ export function ModelPanel({
 }) {
   const model = useModelState()
   const [storage, setStorage] = useState<ModelStorage>()
-  const [working, setWorking] = useState(false)
   const active = useRef<AbortController | undefined>(undefined)
 
   const refreshStorage = () => {
@@ -112,6 +115,17 @@ export function ModelPanel({
     active.current = undefined
     onNote('Download cancelled. Files already received stay cached.')
   }
+  const manage = async (action: () => Promise<void>) => {
+    setWorking(true)
+    try {
+      await action()
+    } catch (error) {
+      onNote(error instanceof Error ? error.message : 'Model settings could not be updated. Retry.')
+    } finally {
+      refreshStorage()
+      setWorking(false)
+    }
+  }
   const release = async () => {
     const { releaseTextModel } = await import('../text-model/client.ts')
     releaseTextModel()
@@ -121,7 +135,6 @@ export function ModelPanel({
     const { releaseTextModel } = await import('../text-model/client.ts')
     releaseTextModel()
     const removed = await deleteModelStorage()
-    refreshStorage()
     onNote(
       removed
         ? `Deleted ${removed} cached files. The next AI rewrite downloads the model again.`
@@ -183,7 +196,7 @@ export function ModelPanel({
           <button
             type="button"
             className={button}
-            disabled={supported !== true || busy || loading}
+            disabled={supported !== true || busy || working || loading}
             onClick={() => {
               void download()
             }}
@@ -195,9 +208,9 @@ export function ModelPanel({
           <button
             type="button"
             className={button}
-            disabled={busy}
+            disabled={busy || working}
             onClick={() => {
-              void release()
+              void manage(release)
             }}
           >
             Release model memory
@@ -207,9 +220,9 @@ export function ModelPanel({
           <button
             type="button"
             className={button}
-            disabled={busy || loading}
+            disabled={busy || working || loading}
             onClick={() => {
-              void remove()
+              void manage(remove)
             }}
           >
             Delete downloaded files

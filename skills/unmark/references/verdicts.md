@@ -62,16 +62,21 @@ Every report carries its disclaimer. Copy it; see `authorship.md`.
 
 ## Exit codes
 
-| Command   | 0                           | 1                                       | 2                           |
-| --------- | --------------------------- | --------------------------------------- | --------------------------- |
-| `detect`  | `likely_human`, `uncertain` | `likely_ai`                             | bad usage, no prose to read |
-| `inspect` | nothing `confirmed`         | something `confirmed` is present        | bad usage                   |
-| `decode`  | a payload was recovered     | nothing hidden found                    | bad usage                   |
-| `audit`   | the tree is clean           | at least one file carries a mark        | bad usage                   |
-| `verify`  | the rewrite passed          | it was rejected; the reasons are listed | no `--against`              |
-| `rewrite` | accepted, or a prompt       | rejected, or no model answered          | bad usage                   |
+| Command   | 0                           | 1                                       | 2                                             |
+| --------- | --------------------------- | --------------------------------------- | --------------------------------------------- |
+| `detect`  | `likely_human`, `uncertain` | `likely_ai`                             | bad usage, no prose to read                   |
+| `inspect` | no confirmed marks          | confirmed marks found                   | usage error, unsupported or refused input     |
+| `decode`  | a payload was recovered     | nothing hidden found                    | bad usage                                     |
+| `audit`   | complete with no marks      | at least one file carries a mark        | usage error or incomplete audit without marks |
+| `verify`  | the rewrite passed          | it was rejected; the reasons are listed | no `--against`                                |
+| `rewrite` | accepted, or a prompt       | rejected, or no model answered          | bad usage                                     |
 
 `detect` also exits **3** on `insufficient_evidence`: an abstention that exited
 0 would read as "passed" in a script.
+
+For `audit --json`, check `skipped` even on exit 1. Each entry gives the file and
+the reason it could not be fully inspected. Refusals alone never count as marks.
+For `clean` and `rewrite` with `--in-place --json`, check `writtenInPlace` to see
+whether a change was saved.
 
 They compose, so `unmark inspect x && ship` does what it looks like.

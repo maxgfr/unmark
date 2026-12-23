@@ -250,9 +250,11 @@ export function ImageTab() {
   // answer: it only holds while the pixels are untouched, and the render below
   // resolves the two into one mode.
   const [keepOriginal, setKeepOriginal] = useState(true)
-  const [format, setFormat] = useState<ExportFormat>('png')
+  const [requested, setFormat] = useState<ExportFormat>('png')
   const [quality, setQuality] = useState(DEFAULT_QUALITY)
   const [encodable, setEncodable] = useState<ReadonlySet<ExportFormat>>()
+  const fallback = encodable !== undefined && !encodable.has(requested)
+  const format = fallback ? 'png' : requested
   const [measured, setMeasured] = useState<ReadonlyMap<string, Blob>>(new Map())
   const [measuring, setMeasuring] = useState(false)
 
@@ -279,6 +281,9 @@ export function ImageTab() {
    * picture the visitor has moved on from and be filed as a scan of it.
    */
   const scanJob = useRef(0)
+  // File reads and the non-worker fallback cannot be terminated. Only the
+  // latest operation may publish a result or clear the busy indicator.
+  const operation = useRef(0)
 
   const offload = useCallback(() => {
     worker.current ??= new ImageWorker()
@@ -318,7 +323,9 @@ export function ImageTab() {
       }
       try {
         const found = workerAvailable()
-          ? await offload().scan(source, options, (fraction) => setProgress(fraction))
+          ? await offload().scan(source, options, (fraction) => {
+              if (mode === 'whole' && job === scanJob.current) setProgress(fraction)
+            })
           : { candidates: findOverlays(source, options) }
 
         // undefined is a cancel, and a stale job is a picture the visitor has
@@ -350,10 +357,20 @@ export function ImageTab() {
 
   // A worker outlives the component unless it is told not to, and it may be
   // holding a 28 MB model.
-  useEffect(() => () => worker.current?.dispose(), [])
+  useEffect(
+    () => () => {
+      operation.current++
+      scanJob.current++
+      worker.current?.dispose()
+    },
+    [],
+  )
 
   const accept = useCallback(
     async (file: File) => {
+      const job = ++operation.current
+      scanJob.current++
+      setProgress(0)
       setError('')
       setBusy('reading')
       // A scan still running belongs to the file being replaced. The id map keeps
@@ -362,10 +379,13 @@ export function ImageTab() {
       worker.current?.cancel()
       try {
         const bytes = new Uint8Array(await file.arrayBuffer())
+        if (job !== operation.current) return
         // Metadata first, always: it is the part that can be removed losslessly.
         const stripped = await cleanContainer(bytes, file.name)
+        if (job !== operation.current) return
         const decoded = await rasterFromBlob(new Blob([bytes as BlobPart]))
 
+        if (job !== operation.current) return
         setLoaded({
           name: file.name,
           raster: decoded,
@@ -374,6 +394,7 @@ export function ImageTab() {
           output: stripped.output,
           container: stripped.format,
         })
+        setMeasured(new Map())
         setRaster(decoded)
         setHistory([])
         setSelection(undefined)
@@ -393,11 +414,12 @@ export function ImageTab() {
         setQuality(DEFAULT_QUALITY)
         setKeepOriginal(true)
         setBusy('')
-        await runScan(decoded, 'corners')
+        void runScan(decoded, 'corners')
       } catch (cause) {
-        setError(cause instanceof Error ? cause.message : 'that file could not be decoded')
+        if (job === operation.current)
+          setError(cause instanceof Error ? cause.message : 'that file could not be decoded')
       } finally {
-        setBusy('')
+        if (job === operation.current) setBusy('')
       }
     },
     [runScan],
@@ -405,6 +427,7 @@ export function ImageTab() {
 
   const apply = useCallback((next: Raster, current: Raster) => {
     setHistory((past) => [...past, current].slice(-UNDO_DEPTH))
+    setMeasured(new Map())
     setRaster(next)
     // A crop moves the origin and a resample moves everything, so a rectangle
     // drawn against the old picture points somewhere else in the new one. The
@@ -487,16 +510,20 @@ export function ImageTab() {
 
     setBusy('disrupting')
     setProgress(0)
+    const job = ++operation.current
     try {
       const outcome = workerAvailable()
         ? await offload().disrupt(raster, options)
         : { raster: await disrupt(raster, options, requantizeJpeg), note: '' }
-      if (outcome) apply(outcome.raster, raster)
+      if (job === operation.current && outcome) apply(outcome.raster, raster)
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'the disruption pass failed')
+      if (job === operation.current)
+        setError(cause instanceof Error ? cause.message : 'the disruption pass failed')
     } finally {
-      setBusy('')
-      setProgress(0)
+      if (job === operation.current) {
+        setBusy('')
+        setProgress(0)
+      }
     }
   }, [raster, crop, resampleRound, jpeg, lowBits, noise, apply, offload])
 
@@ -512,11 +539,10 @@ export function ImageTab() {
   const lossless = keepOriginal && !edited
 
   useEffect(() => {
-    void encodableFormats().then(setEncodable)
+    void encodableFormats()
+      .then(setEncodable)
+      .catch(() => setEncodable(new Set(['png'])))
   }, [])
-
-  // Any edit invalidates every measurement, including the one on screen.
-  useEffect(() => setMeasured(new Map()), [raster])
 
   const encodeNow = useCallback(
     async (source: Raster, chosen: ExportFormat, level: number): Promise<Blob | undefined> => {
@@ -544,7 +570,8 @@ export function ImageTab() {
   )
 
   useEffect(() => {
-    if (!raster || lossless || busy !== '') return
+    setMeasuring(false)
+    if (!raster || !encodable || lossless || busy !== '') return
 
     const pending = wanted.find((key) => !measured.has(key))
     if (!pending) return
@@ -557,10 +584,28 @@ export function ImageTab() {
         .then((blob) => {
           // A cancel elsewhere terminates the shared worker and resolves this
           // with nothing. There is no result and no failure to report.
-          if (live && blob) setMeasured((known) => new Map(known).set(pending, blob))
+          if (!live || !blob) return
+          if (blob.type !== mimeOf(target)) {
+            if (target === 'png') throw new Error('PNG encoding failed')
+            setEncodable((known) => {
+              const supported = new Set(known)
+              supported.delete(target)
+              return supported
+            })
+            return
+          }
+          // Retain at most the selected encode and its PNG comparison.
+          setMeasured((known) => {
+            const next = new Map(known)
+            for (const key of known.keys()) if (!wanted.includes(key)) next.delete(key)
+            return next.set(pending, blob)
+          })
         })
         .catch(() => {
-          if (live) setError('this browser could not encode that format')
+          if (!live) return
+          if (target === 'png')
+            setError('PNG encoding failed. Try another format or a smaller image.')
+          else setEncodable(new Set([...encodable].filter((item) => item !== target)))
         })
         .finally(() => {
           if (live) setMeasuring(false)
@@ -571,13 +616,22 @@ export function ImageTab() {
       live = false
       clearTimeout(timer)
     }
-  }, [raster, lossless, busy, wanted, measured, format, quality, encodeNow])
+  }, [raster, encodable, lossless, busy, wanted, measured, format, quality, encodeNow])
 
-  const download = useCallback(async () => {
+  const originalOnly =
+    loaded?.container === 'unknown' || loaded?.metadata.some((item) => item.refusal)
+  const filename = loaded
+    ? lossless
+      ? originalOnly
+        ? loaded.name
+        : cleanedName(loaded.name)
+      : exportName(loaded.name, format)
+    : ''
+  const download = useCallback(() => {
     if (!raster || !loaded) return
 
     if (lossless) {
-      saveBlob(new Blob([loaded.output as BlobPart]), cleanedName(loaded.name))
+      saveBlob(new Blob([loaded.output as BlobPart]), filename)
       return
     }
 
@@ -585,10 +639,10 @@ export function ImageTab() {
     // second time to produce the file would risk handing over something other
     // than the thing that was measured.
     const key = measureKey(format, quality)
-    const blob = measured.get(key) ?? (await encodeNow(raster, format, quality))
+    const blob = measured.get(key)
     if (!blob) return
-    saveBlob(blob, exportName(loaded.name, format))
-  }, [raster, loaded, lossless, format, quality, measured, encodeNow])
+    saveBlob(blob, filename)
+  }, [raster, loaded, lossless, format, quality, measured, filename])
 
   /**
    * Look everywhere, on request.
@@ -627,12 +681,13 @@ export function ImageTab() {
 
     setBusy(`removing ${safe.length === 1 ? 'one region' : `${safe.length} regions`}`)
     setProgress(0)
+    const job = ++operation.current
     try {
       const outcome = workerAvailable()
         ? await offload().removeAll(raster, safe, (fraction) => setProgress(fraction))
         : { raster: removeAll(raster, safe), note: '' }
 
-      if (!outcome) return
+      if (job !== operation.current || !outcome) return
       apply(outcome.raster, raster)
       // The list is withdrawn the moment the pixels change, so without this
       // there is nothing left on screen saying what just happened. The worker
@@ -644,10 +699,13 @@ export function ImageTab() {
           : outcome.note,
       )
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'the removal failed')
+      if (job === operation.current)
+        setError(cause instanceof Error ? cause.message : 'the removal failed')
     } finally {
-      setBusy('')
-      setProgress(0)
+      if (job === operation.current) {
+        setBusy('')
+        setProgress(0)
+      }
     }
   }, [raster, chosen, apply, offload])
 
@@ -674,16 +732,20 @@ export function ImageTab() {
 
     setBusy('inpainting')
     setProgress(0)
+    const job = ++operation.current
     try {
       const outcome = workerAvailable()
         ? await offload().inpaint(raster, mask, (fraction) => setProgress(fraction))
         : { raster: inpaint(raster, mask), note: '' }
-      if (outcome) apply(outcome.raster, raster)
+      if (job === operation.current && outcome) apply(outcome.raster, raster)
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'the inpaint failed')
+      if (job === operation.current)
+        setError(cause instanceof Error ? cause.message : 'the inpaint failed')
     } finally {
-      setBusy('')
-      setProgress(0)
+      if (job === operation.current) {
+        setBusy('')
+        setProgress(0)
+      }
     }
   }, [raster, chosen, apply, offload])
 
@@ -695,20 +757,24 @@ export function ImageTab() {
 
     setBusy('inpainting')
     setProgress(0)
+    const job = ++operation.current
     try {
       if (workerAvailable()) {
         const outcome = await offload().inpaint(raster, mask, (fraction) => setProgress(fraction))
         // undefined means the Cancel button was pressed. Nothing to report and
         // nothing to apply.
-        if (outcome) apply(outcome.raster, raster)
+        if (job === operation.current && outcome) apply(outcome.raster, raster)
       } else {
         apply(inpaint(raster, mask), raster)
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'the inpaint failed')
+      if (job === operation.current)
+        setError(cause instanceof Error ? cause.message : 'the inpaint failed')
     } finally {
-      setBusy('')
-      setProgress(0)
+      if (job === operation.current) {
+        setBusy('')
+        setProgress(0)
+      }
     }
   }, [raster, committed, apply, offload])
 
@@ -721,12 +787,14 @@ export function ImageTab() {
 
     setBusy(modelReady ? 'inpainting with MI-GAN' : 'downloading the model')
     setProgress(0)
+    const job = ++operation.current
     try {
       const outcome = workerAvailable()
         ? await offload().migan(raster, mask, (_fraction, note) => note && setBusy(note))
         : await (async () => {
             const result = await inpaintWithMigan(raster, mask, {
               onProgress: (stage) =>
+                job === operation.current &&
                 setBusy(stage === 'model' ? 'downloading the model' : 'inpainting with MI-GAN'),
             })
             return result
@@ -737,19 +805,26 @@ export function ImageTab() {
               : undefined
           })()
 
-      if (!outcome) return
+      if (job !== operation.current || !outcome) return
       setModelReady(true)
       apply(outcome.raster, raster)
       setAiNote(outcome.note)
     } catch (cause) {
-      setError(cause instanceof Error ? `MI-GAN failed: ${cause.message}` : 'MI-GAN failed to run')
+      if (job === operation.current)
+        setError(
+          cause instanceof Error ? `MI-GAN failed: ${cause.message}` : 'MI-GAN failed to run',
+        )
     } finally {
-      setBusy('')
-      setProgress(0)
+      if (job === operation.current) {
+        setBusy('')
+        setProgress(0)
+      }
     }
   }, [raster, committed, apply, offload, modelReady])
 
   const cancel = useCallback(() => {
+    operation.current++
+    scanJob.current++
     worker.current?.cancel()
     setBusy('')
     setProgress(0)
@@ -777,16 +852,20 @@ export function ImageTab() {
     setError('')
     setBusy('removing one region')
     setProgress(0)
+    const job = ++operation.current
     try {
       const outcome = workerAvailable()
         ? await offload().removeAll(raster, [candidate], (fraction) => setProgress(fraction))
         : { raster: removeOverlay(raster, candidate), note: '' }
-      if (outcome) apply(outcome.raster, raster)
+      if (job === operation.current && outcome) apply(outcome.raster, raster)
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'the removal failed')
+      if (job === operation.current)
+        setError(cause instanceof Error ? cause.message : 'the removal failed')
     } finally {
-      setBusy('')
-      setProgress(0)
+      if (job === operation.current) {
+        setBusy('')
+        setProgress(0)
+      }
     }
   }, [raster, estimate, flat, apply, offload])
 
@@ -794,6 +873,7 @@ export function ImageTab() {
     const previous = history.at(-1)
     if (!previous) return
     setHistory((past) => past.slice(0, -1))
+    setMeasured(new Map())
     setRaster(previous)
   }, [history])
 
@@ -933,7 +1013,12 @@ export function ImageTab() {
             </div>
           )}
           {working && !raster ? (
-            <output className="mt-3 block text-sm text-[var(--color-muted)]">Reading image…</output>
+            <div className="mt-3 flex gap-3 text-sm">
+              <output className="text-[var(--color-muted)]">Reading image…</output>
+              <button type="button" onClick={cancel} className="underline">
+                Cancel
+              </button>
+            </div>
           ) : undefined}
           <input
             ref={picker}
@@ -1031,9 +1116,9 @@ export function ImageTab() {
                   </span>
                 </p>
                 <p className="mt-1 text-xs text-[var(--color-muted)]">
-                  The file that arrived, minus its metadata. Every pixel is byte for byte the one it
-                  came with, and nothing is compressed a second time — which is why this is the
-                  smallest honest answer while the picture is untouched.
+                  {originalOnly
+                    ? 'The original is unchanged. Metadata could not be removed.'
+                    : 'The original pixels are preserved. Only removable metadata is stripped.'}
                 </p>
               </div>
             ) : (
@@ -1056,6 +1141,11 @@ export function ImageTab() {
                   }))}
                 />
 
+                {fallback ? (
+                  <output className="text-xs">
+                    This browser cannot encode {FORMAT_LABEL[requested]}. PNG is selected instead.
+                  </output>
+                ) : undefined}
                 {format === 'png' ? undefined : (
                   <Slider
                     label="Quality"
@@ -1112,7 +1202,7 @@ export function ImageTab() {
             <div className="mt-3 flex flex-wrap items-center gap-3">
               <button
                 type="button"
-                disabled={working || (!lossless && !current && measuring)}
+                disabled={working || (!lossless && !current)}
                 onClick={() => void download()}
                 className="inline-flex items-center gap-1.5 rounded-md border border-[var(--color-rule)] px-2.5 py-1 text-xs text-[var(--color-bone)] transition-colors duration-150 hover:border-[var(--color-rule-bright)] hover:bg-[var(--color-panel)] disabled:cursor-not-allowed disabled:opacity-40"
               >
@@ -1120,18 +1210,27 @@ export function ImageTab() {
                 Download
               </button>
               <span className="tnum truncate font-mono text-xs text-[var(--color-muted)]">
-                {lossless ? cleanedName(loaded.name) : exportName(loaded.name, format)}
+                {filename}
               </span>
             </div>
           </Section>
         ) : undefined}
 
         {loaded ? (
-          <Section title="Metadata in the file" aside={summariseOutcomes(loaded.metadata)}>
-            <FindingsTable findings={loaded.metadata} />
+          <Section
+            title="Metadata in the file"
+            aside={originalOnly ? 'Original unchanged' : summariseOutcomes(loaded.metadata)}
+          >
+            {loaded.container === 'unknown' ? (
+              <p>Unsupported metadata format. This file was not inspected.</p>
+            ) : (
+              <FindingsTable findings={loaded.metadata} />
+            )}
             <p className="mt-2 text-xs text-[var(--color-muted)]">
               {lossless
-                ? 'Removed from the download above, which is otherwise the file you dropped in. This is the lossless half — the pixels are not touched.'
+                ? originalOnly
+                  ? 'Metadata may remain in the original file.'
+                  : 'Only removable metadata is stripped. The pixels are unchanged.'
                 : 'A re-encode drops all of this on its own: the encoder writes a new file from the pixels and nothing else survives the trip.'}
             </p>
           </Section>

@@ -92,12 +92,13 @@ function ask(
 
 /** Downloads the files if needed and loads the model, without rewriting anything. */
 export async function prepareTextModel(signal: AbortSignal): Promise<void> {
-  if (running) throw new Error('A rewrite is already running.')
-  if (!(await canDeepClean()))
-    throw new Error('AI rewriting needs WebGPU with shader-f16. Basic cleaning is ready.')
-  signal.throwIfAborted()
+  if (running) throw new Error('The local model is already in use.')
   running = true
   try {
+    signal.throwIfAborted()
+    if (!(await canDeepClean()))
+      throw new Error('AI rewriting needs WebGPU with shader-f16. Basic cleaning is ready.')
+    signal.throwIfAborted()
     await ask({ id: ++nextId, kind: 'prepare' }, signal)
   } finally {
     running = false
@@ -110,12 +111,13 @@ export async function deepClean(
   onProgress: (text: string) => void,
   mode: 'deep' | 'ultra' = 'deep',
 ) {
-  if (running) throw new Error('A rewrite is already running.')
-  if (!(await canDeepClean()))
-    throw new Error('AI rewriting needs WebGPU with shader-f16. Basic cleaning is ready.')
-  signal.throwIfAborted()
+  if (running) throw new Error('The local model is already in use.')
   running = true
   try {
+    signal.throwIfAborted()
+    if (!(await canDeepClean()))
+      throw new Error('AI rewriting needs WebGPU with shader-f16. Basic cleaning is ready.')
+    signal.throwIfAborted()
     const generate: Generate = (prompt, attemptSignal) =>
       ask({ id: ++nextId, prompt }, attemptSignal, onProgress)
     const options = { timeoutMs: 180_000, signal, onProgress, makePrompt: localRewritePrompt }

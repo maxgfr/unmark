@@ -74,6 +74,14 @@ describe('cleanContainer', () => {
     expect(result.findings.map((f) => f.kind).sort()).toEqual(['generator_tag', 'zwj_family'])
   })
 
+  it('preserves script literals through both passes and locates marks after them', async () => {
+    const script = '<script>const text = "a\u200bb — https://x.org?utm_source=chatgpt.com"</script>'
+    const html = '<meta name="generator" content="tool">' + script + '<p>a\u200bb</p>'
+    const result = await cleanContainer(encode(html), 'demo.html', { typography: true })
+    expect(decodeUtf8(result.output)).toBe(script + '<p>ab</p>')
+    expect(result.findings.map((item) => item.offset)).toEqual([0, html.lastIndexOf(ZWSP)])
+  })
+
   it('cleans invisible characters out of a plain text file', async () => {
     const result = await cleanContainer(encode(`a${ZWSP}b`), 'note.txt')
     expect(decodeUtf8(result.output)).toBe('ab')
@@ -136,5 +144,24 @@ describe('round trip', () => {
       const again = await inspectContainer(cleaned.output)
       expect(again.findings, `${label} still had findings after cleaning`).toEqual([])
     }
+  })
+})
+
+describe('text file boundaries', () => {
+  it('retains the UTF-8 signature without moving offsets in the decoded text', async () => {
+    const clean = encode('\uFEFFBonjour')
+    expect((await cleanContainer(clean)).output).toEqual(clean)
+    const result = await cleanContainer(encode('\uFEFFBon\u200bjour'))
+    expect(result.output).toEqual(clean)
+    expect(result.findings[0]?.offset).toBe(3)
+    const md = await cleanContainer(encode('\uFEFF---\r\ntitle: A\r\nmodel: X\r\n---\r\nBody'))
+    expect(md.output).toEqual(encode('\uFEFF---\r\ntitle: A\r\n---\r\nBody'))
+  })
+
+  it('leaves binary input alone even with a long text prefix', async () => {
+    const bytes = encode('a'.repeat(8192) + '\0b\u200bc')
+    const result = await cleanContainer(bytes)
+    expect(result.format).toBe('unknown')
+    expect(result.output).toBe(bytes)
   })
 })

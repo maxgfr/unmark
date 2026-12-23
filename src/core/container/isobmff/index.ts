@@ -375,6 +375,7 @@ function refuse(plan: Plan, reason: string): ContainerResult {
     label: 'File returned unchanged — it could not be rewritten safely',
     evidence: reason,
     preserved: reason,
+    refusal: true,
   }
   // Only the findings that were on their way out get the refusal attached.
   // Anything already in `preserved` was never going to be removed, and saying

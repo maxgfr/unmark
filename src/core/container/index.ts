@@ -18,7 +18,7 @@ import { cleanIsobmff, sniffIsobmff } from './isobmff/index.ts'
 import { cleanZipDocument } from './zipdoc.ts'
 import { ooxmlFlavour, readZip, sniffZip, zipDocumentKind } from './zip.ts'
 import { cleanHtml, cleanMarkdown, cleanSvg, type TextCleanResult } from './markup.ts'
-import { decodeUtf8, encode, type ContainerResult, type MediaEntry } from './types.ts'
+import { encode, startsWith, type ContainerResult, type MediaEntry } from './types.ts'
 
 import type { ContainerFormat } from './formats.ts'
 export type { ContainerFormat } from './formats.ts'
@@ -62,15 +62,18 @@ const extensionOf = (name?: string) => name?.toLowerCase().match(/\.([a-z0-9]+)$
  * A strict decode is the test. A NUL byte is checked separately because it is
  * valid UTF-8 and still means binary in every practical case.
  */
-function looksLikeText(bytes: Uint8Array): boolean {
-  if (bytes.subarray(0, 8192).includes(0)) return false
+function textOf(bytes: Uint8Array): string | undefined {
+  if (bytes.includes(0)) return undefined
   try {
-    new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-    return true
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
   } catch {
-    return false
+    return undefined
   }
 }
+
+// TextDecoder consumes the UTF-8 signature. Keep it outside the editable
+// string so markup detection and offsets still address the decoded text.
+export const hasUtf8Bom = (bytes: Uint8Array) => startsWith(bytes, [0xef, 0xbb, 0xbf])
 
 /** Text formats have no magic bytes, so this is content first and name second. */
 function sniffText(text: string, name?: string): ContainerFormat {
@@ -118,6 +121,31 @@ async function sniffBinary(bytes: Uint8Array): Promise<ContainerFormat | undefin
   return undefined
 }
 
+// The Unicode, provenance and optional style passes work on prose. Running
+// them on a script can edit a string literal, even if markup removal was safe.
+function cleanProse(stage: TextCleanResult, options?: TextOptions) {
+  const { output: text, protectedRanges } = stage
+  if (!protectedRanges?.length) return cleanText(text, options)
+  const findings: Finding[] = []
+  const preserved: Finding[] = []
+  let cursor = 0
+  let output = ''
+  function append(end: number) {
+    if (cursor === end) return
+    const part = cleanText(text.slice(cursor, end), options)
+    output += part.output
+    for (const item of part.findings) findings.push({ ...item, offset: cursor + item.offset })
+    for (const item of part.preserved) preserved.push({ ...item, offset: cursor + item.offset })
+  }
+  for (const range of protectedRanges) {
+    append(range.start)
+    output += text.slice(range.start, range.end)
+    cursor = range.end
+  }
+  append(text.length)
+  return { output, findings, preserved }
+}
+
 /**
  * Strip a file's provenance metadata.
  *
@@ -145,20 +173,23 @@ export async function cleanContainer(
   // An unreadable zip, or bytes that are not text, are both handed back exactly
   // as they arrived. Returning half a file, or a file with every invalid byte
   // replaced, is worse than saying the format is not recognised.
-  if (binary === 'unknown' || !looksLikeText(bytes)) {
+  const text = binary === 'unknown' ? undefined : textOf(bytes)
+  if (text === undefined) {
     return { output: bytes, findings: [], preserved: [], format: 'unknown', textual: false }
   }
 
-  const text = decodeUtf8(bytes)
   const format = sniffText(text, name)
   const markup = MARKUP[format]
 
   const stage1 = markup ? markup(text) : { output: text, findings: [] as Finding[], splices: [] }
-  const stage2 = cleanText(stage1.output, options)
+  const stage2 = cleanProse(stage1, options)
   const frame = splice(text, stage1.splices).frame
 
   return {
-    output: encode(stage2.output),
+    output:
+      stage2.output === text
+        ? bytes
+        : encode(hasUtf8Bom(bytes) ? '\uFEFF' + stage2.output : stage2.output),
     findings: [
       ...stage1.findings,
       ...stage2.findings.map((finding) => rebase(frame, finding)),
@@ -210,8 +241,8 @@ export async function readTextual(
   name?: string,
 ): Promise<{ text: string; format: ContainerFormat } | undefined> {
   const binary = await sniffBinary(bytes)
-  if (binary !== undefined || !looksLikeText(bytes)) return undefined
-  const text = decodeUtf8(bytes)
+  const text = binary === undefined ? textOf(bytes) : undefined
+  if (text === undefined) return undefined
   return { text, format: sniffText(text, name) }
 }
 

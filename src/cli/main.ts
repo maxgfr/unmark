@@ -10,7 +10,12 @@ import { chmod, readdir, readFile, realpath, rename, rm, stat, writeFile } from 
 import { join, relative } from 'node:path'
 import process from 'node:process'
 import { VERSION } from '../core/index.ts'
-import { cleanContainer, inspectContainer, type ContainerFormat } from '../core/container/index.ts'
+import {
+  cleanContainer,
+  hasUtf8Bom,
+  inspectContainer,
+  type ContainerFormat,
+} from '../core/container/index.ts'
 import { decodeStego } from '../core/text/stego.ts'
 import { analyzeStyle, PLAIN, stylometryFindings } from '../core/text/index.ts'
 import {
@@ -79,7 +84,8 @@ USAGE
                                  did a rewrite clear the gates, or only read better
 
 OPTIONS
-  --json              machine-readable output
+  --                  treat remaining arguments as filenames
+  --json              machine-readable output, including writtenInPlace with --in-place
   --in-place          write the result back to the file (clean and rewrite)
   --force             clean a signed PDF anyway. The signature becomes void.
   --paranoid          also strip emoji glue and script joiners; CORRUPTS real text
@@ -262,14 +268,19 @@ function summarise(findings: readonly Finding[], out: string[], mode: ReportMode
     available: 0,
     reported: 0,
   }
-  for (const finding of findings) counts[outcomeOf(finding, mode)] += 1
+  let refused = 0
+  for (const finding of findings) {
+    if (finding.refusal) refused++
+    else counts[outcomeOf(finding, mode)] += 1
+  }
 
   const parts = [
+    refused > 0 ? 'processing refused' : '',
     counts.removed > 0 ? `${counts.removed} removed` : '',
     counts.removable > 0
       ? `${counts.removable} removable — nothing was changed, \`unmark clean\` removes them`
       : '',
-    counts.kept > 0 ? `${counts.kept} kept as legitimate` : '',
+    counts.kept > 0 ? `${counts.kept} kept` : '',
     counts.available > 0 ? `${counts.available} available behind an option` : '',
     counts.reported > 0 ? `${counts.reported} reported only` : '',
   ].filter(Boolean)
@@ -376,6 +387,7 @@ async function commandInspect(target: string, options: Options): Promise<number>
   // then count as a marked file. Style is a reading, never a mark, and it is
   // never `confirmed`, so the exit code below cannot move because of it.
   const text = textual ? decodeUtf8(source.bytes) : undefined
+  const refused = report.findings.some((f) => f.refusal) || report.format === 'unknown'
   const style = text === undefined ? undefined : analyzeStyle(text)
   const stylometry = text === undefined ? [] : stylometryFindings(text)
 
@@ -393,17 +405,19 @@ async function commandInspect(target: string, options: Options): Promise<number>
     )
   } else {
     const out = [`${bold(source.name)} ${dim(`· ${report.format}`)}`, '']
-    renderFindings([...report.findings, ...stylometry], out, 'inspect')
+    if (report.format === 'unknown') out.push('  unsupported format — not inspected')
+    else renderFindings([...report.findings, ...stylometry], out, 'inspect')
     renderMedia(report.media ?? [], out)
     if (report.coverage && report.coverage.length > 0) {
       out.push('', ...report.coverage.map((line) => dim(`  scanned: ${line}`)))
     }
-    summarise([...report.findings, ...stylometry], out, 'inspect')
+    if (report.format !== 'unknown') summarise([...report.findings, ...stylometry], out, 'inspect')
     process.stdout.write(`${out.join('\n')}\n`)
   }
 
   // Exit 1 when something confirmed is present, so this composes in a script.
-  return report.findings.some((f) => f.verdict === 'confirmed') ? 1 : 0
+  if (report.findings.some((f) => !f.refusal && f.verdict === 'confirmed')) return 1
+  return refused ? 2 : 0
 }
 
 async function commandClean(target: string, options: Options): Promise<number> {
@@ -418,8 +432,22 @@ async function commandClean(target: string, options: Options): Promise<number> {
   const source = await readSource(target)
   const result = await cleanContainer(source.bytes, source.name, textOptions(options))
 
+  const refusal = result.preserved.find((f) => f.refusal)
+  const blocked = refusal !== undefined || result.format === 'unknown'
+  if (blocked && !options.json) {
+    process.stderr.write(
+      'unmark: ' + (refusal?.label ?? 'unsupported format') + ' — nothing written\n',
+    )
+    if (refusal?.preserved) process.stderr.write(refusal.preserved + '\n')
+    return 2
+  }
   if (options.inPlace) {
-    await writeInPlace(target, result.output)
+    const writtenInPlace =
+      !blocked &&
+      result.output !== source.bytes &&
+      (result.output.length !== source.bytes.length ||
+        result.output.some((byte, i) => byte !== source.bytes[i]))
+    if (writtenInPlace) await writeInPlace(target, result.output)
     if (options.json) {
       // `--json` promises machine-readable output. Combined with `--in-place`
       // it used to emit nothing at all on either stream, so
@@ -431,7 +459,7 @@ async function commandClean(target: string, options: Options): Promise<number> {
           {
             file: source.name,
             format: result.format,
-            writtenInPlace: true,
+            writtenInPlace,
             findings: result.findings,
             preserved: result.preserved,
           },
@@ -439,10 +467,14 @@ async function commandClean(target: string, options: Options): Promise<number> {
           2,
         )}\n`,
       )
-      return 0
+      return blocked ? 2 : 0
     }
 
-    const out = [`${bold(source.name)} ${dim(`· ${result.format} · written in place`)}`, '']
+    const out = [
+      bold(source.name) +
+        dim(' · ' + result.format + (writtenInPlace ? ' · written in place' : ' · unchanged')),
+      '',
+    ]
     renderFindings([...result.findings, ...result.preserved], out, 'clean')
     summarise([...result.findings, ...result.preserved], out, 'clean')
     process.stderr.write(`${out.join('\n')}\n`)
@@ -463,11 +495,11 @@ async function commandClean(target: string, options: Options): Promise<number> {
         2,
       )}\n`,
     )
-    return 0
+    return blocked ? 2 : 0
   }
 
   if (result.textual) {
-    process.stdout.write(decodeUtf8(result.output))
+    process.stdout.write((hasUtf8Bom(result.output) ? '\uFEFF' : '') + decodeUtf8(result.output))
     return 0
   }
 
@@ -541,74 +573,82 @@ const SKIP = new Set(['node_modules', '.git', 'dist', 'coverage', '.next', 'buil
 // starts producing rows before it has finished. Resolving every entry up front
 // would reorder the output and hold the whole listing in memory to do it.
 // oxlint-disable no-await-in-loop
-async function* walk(dir: string, seen = new Set<string>()): AsyncGenerator<string> {
+type SkipFile = (path: string, reason: unknown) => void
+async function* walk(
+  dir: string,
+  skip: SkipFile,
+  seen = new Set<string>(),
+): AsyncGenerator<string> {
   let entries
   try {
+    const canonical = await realpath(dir)
+    if (seen.has(canonical)) return
+    seen.add(canonical)
     entries = await readdir(dir, { withFileTypes: true })
   } catch (error) {
-    const why = error instanceof Error ? error.message : String(error)
-    process.stderr.write(`unmark: skipped ${dir} — ${why}\n`)
+    skip(dir, error)
     return
   }
-
   for (const entry of entries) {
     if (SKIP.has(entry.name)) continue
     const path = join(dir, entry.name)
-
-    let resolved = path
-    if (entry.isSymbolicLink()) {
-      try {
-        resolved = await realpath(path)
-      } catch {
-        continue // A broken link points at nothing to audit.
-      }
-      if (seen.has(resolved)) continue
-      seen.add(resolved)
-    }
-
-    let info
     try {
-      info = await stat(resolved)
-    } catch {
-      continue
+      const info = entry.isSymbolicLink() ? await stat(path) : entry
+      if (info.isDirectory()) yield* walk(path, skip, seen)
+      else if (info.isFile()) yield path
+    } catch (error) {
+      skip(path, error)
     }
-    if (info.isDirectory()) yield* walk(path, seen)
-    else if (info.isFile()) yield path
   }
 }
-// oxlint-enable no-await-in-loop
 
 async function commandAudit(target: string, options: Options): Promise<number> {
   const isDirectory = (await stat(target)).isDirectory()
   const root = isDirectory ? target : '.'
   const marked: { file: string; format: ContainerFormat; findings: Finding[] }[] = []
-
-  const paths = isDirectory ? walk(target) : [target]
+  const skipped: { file: string; reason: string }[] = []
+  const skip: SkipFile = (path, error) => {
+    const reason = error instanceof Error ? error.message : String(error)
+    skipped.push({ file: relative(root, path) || '.', reason })
+    if (!options.json) process.stderr.write('unmark: skipped ' + path + ' — ' + reason + '\n')
+  }
+  const paths = isDirectory ? walk(target, skip) : [target]
   for await (const path of paths) {
-    let bytes: Uint8Array
     try {
-      bytes = new Uint8Array(await readFile(path))
-    } catch {
-      continue // unreadable is not a finding
-    }
-    // Skip files too large to be worth scanning as metadata containers.
-    if (bytes.length > 64 * 1024 * 1024) continue
-
-    const report = await inspectContainer(bytes, path, textOptions(options))
-    const real = report.findings.filter((f) => f.verdict !== 'likely_false_positive')
-    if (real.length > 0) {
-      marked.push({ file: relative(root, path), format: report.format, findings: real })
+      const info = await stat(path)
+      if (!info.isFile() || info.size > 64 * 1024 * 1024) {
+        skip(path, info.isFile() ? 'above 64 MiB limit' : 'not a regular file')
+        continue
+      }
+      const bytes = new Uint8Array(await readFile(path))
+      const report = await inspectContainer(bytes, path, textOptions(options))
+      const refusal = report.findings.find((f) => f.refusal)
+      if (refusal) skip(path, refusal.label)
+      if (report.format === 'unknown') skip(path, 'unsupported format')
+      const real = report.findings.filter(
+        (f) => !f.refusal && f.verdict !== 'likely_false_positive',
+      )
+      if (real.length > 0)
+        marked.push({ file: relative(root, path), format: report.format, findings: real })
+    } catch (error) {
+      skip(path, error)
     }
   }
 
+  const code = marked.length ? 1 : skipped.length ? 2 : 0
   if (options.json) {
-    process.stdout.write(`${JSON.stringify({ root, files: marked }, undefined, 2)}\n`)
-    return marked.length > 0 ? 1 : 0
+    process.stdout.write(JSON.stringify({ root, files: marked, skipped }, undefined, 2) + '\n')
+    return code
   }
-
   if (marked.length === 0) {
-    process.stdout.write(dim(`  nothing marked under ${root}\n`))
-    return 0
+    process.stdout.write(
+      dim(
+        skipped.length
+          ? '  incomplete audit — no marks in inspected files\n'
+          : '  nothing marked under ' + root + '\n',
+      ),
+    )
+    return code
   }
 
   const out: string[] = []
@@ -1096,10 +1136,15 @@ function paragraphsOf(text: string): { start: number; end: number; index: number
 async function proseText(
   target: string,
   command: string,
-): Promise<{ text: string; container: boolean } | number> {
+): Promise<{ text: string; container: boolean; bom: boolean } | number> {
   const source = await readSource(target)
   const prose = await readProse(source.bytes, source.name)
-  if (prose) return { text: prose.text, container: prose.source !== undefined }
+  if (prose)
+    return {
+      text: prose.text,
+      container: prose.source !== undefined,
+      bom: hasUtf8Bom(source.bytes),
+    }
   process.stderr.write(
     `unmark: ${source.name} has no prose ${command} can read. It reads text (.txt, .md, .html), .docx and PDF.\n`,
   )
@@ -1153,6 +1198,10 @@ async function commandVerify(target: string, options: Options): Promise<number> 
 }
 
 async function commandRewrite(target: string, options: Options): Promise<number> {
+  if (options.inPlace && target === '-') {
+    process.stderr.write('unmark: --in-place needs a file, not stdin\n')
+    return 2
+  }
   const read = await proseText(target, 'rewrite')
   if (typeof read === 'number') return read
   if (read.container && options.inPlace) {
@@ -1171,8 +1220,11 @@ async function commandRewrite(target: string, options: Options): Promise<number>
     onNote: (note) => process.stderr.write(`${dim(note)}\n`),
   })
 
+  const writtenInPlace = options.inPlace && outcome.kind === 'accepted' && outcome.text !== text
+  if (writtenInPlace) await writeInPlace(target, (read.bom ? '\uFEFF' : '') + outcome.text)
   if (options.json) {
-    process.stdout.write(`${JSON.stringify(outcome, undefined, 2)}\n`)
+    const report = options.inPlace ? { ...outcome, writtenInPlace } : outcome
+    process.stdout.write(JSON.stringify(report, undefined, 2) + '\n')
     return outcome.kind === 'accepted' || outcome.kind === 'prompt' ? 0 : 1
   }
 
@@ -1186,8 +1238,7 @@ async function commandRewrite(target: string, options: Options): Promise<number>
   if (outcome.kind === 'unavailable') return 1
 
   if (outcome.kind === 'accepted') {
-    if (options.inPlace && target !== '-') await writeInPlace(target, outcome.text)
-    else process.stdout.write(`${outcome.text}\n`)
+    if (!options.inPlace) process.stdout.write(`${outcome.text}\n`)
     process.stderr.write(dim(`  accepted after ${outcome.attempts} attempt(s)\n`))
     return 0
   }
@@ -1218,7 +1269,7 @@ async function commandRewrite(target: string, options: Options): Promise<number>
  * --in-place || fail` passed while the file sat untouched. main.test.ts named
  * this hazard and patched the one case that had bitten; this closes the class.
  */
-const KNOWN_FLAGS = new Set([
+const SWITCHES = new Set([
   '--json',
   '--in-place',
   '--paranoid',
@@ -1228,6 +1279,13 @@ const KNOWN_FLAGS = new Set([
   '--plain',
   '--force',
   '--print-prompt',
+  '--rewrite',
+  '--version',
+  '-V',
+  '--help',
+  '-h',
+])
+const VALUE_FLAGS = new Set([
   '--model',
   '--attempts',
   '--against',
@@ -1239,65 +1297,45 @@ const KNOWN_FLAGS = new Set([
   '--top',
   '--register',
   '--apply',
-  '--rewrite',
-  '--version',
-  '-V',
-  '--help',
-  '-h',
 ])
 
 export async function main(argv: readonly string[]): Promise<number> {
-  const flags = new Set(argv.filter((arg) => arg.startsWith('-') && arg !== '-'))
-
-  // `--model=x` carries its value in the same token, so the name is what is
-  // checked. A bare `--` is the conventional end-of-options marker and is not
-  // a flag this tool has anything to say about.
-  const unknown = [...flags]
-    .map((flag) => flag.split('=')[0] as string)
-    .filter((flag) => flag !== '--' && !KNOWN_FLAGS.has(flag))
-  if (unknown.length > 0) {
-    process.stderr.write(
-      `unmark: unknown option${unknown.length === 1 ? '' : 's'} ${unknown.join(', ')}\n\n` +
-        'Run `unmark --help` for the list. Nothing was read and nothing was written.\n',
-    )
+  const flags = new Set<string>()
+  const values = new Map<string, string>()
+  const positional: string[] = []
+  const problems: string[] = []
+  for (let at = 0; at < argv.length; at++) {
+    const arg = argv[at] as string
+    if (arg === '--') {
+      positional.push(...argv.slice(at + 1))
+      break
+    }
+    if (arg === '-' || !arg.startsWith('-')) {
+      positional.push(arg)
+      continue
+    }
+    const eq = arg.indexOf('=')
+    const name = eq < 0 ? arg : arg.slice(0, eq)
+    if (SWITCHES.has(name)) {
+      if (eq >= 0) problems.push(name + ' takes no value')
+      flags.add(name)
+    } else if (VALUE_FLAGS.has(name)) {
+      const next = eq < 0 ? argv[at + 1] : arg.slice(eq + 1)
+      if (!next?.trim() || (eq < 0 && next.startsWith('-'))) {
+        problems.push(name + ' needs a value')
+        continue
+      }
+      if (eq < 0) at++
+      if (values.has(name)) problems.push(name + ' was specified twice')
+      values.set(name, next)
+    } else problems.push('unknown option ' + name)
+  }
+  if (positional.length > 2) problems.push('unexpected argument: ' + positional.slice(2).join(' '))
+  if (problems.length) {
+    process.stderr.write('unmark: ' + problems.join(', ') + '\nRun unmark --help for the list.\n')
     return 2
   }
-
-  /** `--model gpt-x` and `--model=gpt-x` both work; a missing value is undefined. */
-  const value = (name: string): string | undefined => {
-    const inline = argv.find((arg) => arg.startsWith(`${name}=`))
-    if (inline) return inline.slice(name.length + 1)
-    const at = argv.indexOf(name)
-    const next = at === -1 ? undefined : argv[at + 1]
-    return next && !next.startsWith('-') ? next : undefined
-  }
-
-  // A flag's value is not a positional argument — consumed by INDEX, not by
-  // value. Consuming by value deleted the file argument whenever it happened to
-  // equal a flag's value, so `unmark verify x.md --against x.md` lost its
-  // target, fell back to reading stdin, and hung forever with no output.
-  // Verifying a file against itself is the first thing anyone tries.
-  const consumed = new Set<number>()
-  for (const name of [
-    '--model',
-    '--attempts',
-    '--against',
-    '--format',
-    '--lang',
-    '--min-score',
-    '--pages',
-    '--source',
-    '--top',
-    '--register',
-    '--apply',
-  ]) {
-    const at = argv.indexOf(name)
-    const next = at === -1 ? undefined : argv[at + 1]
-    if (at !== -1 && next && !next.startsWith('-')) consumed.add(at + 1)
-  }
-  const positional = argv.filter(
-    (arg, at) => (!arg.startsWith('-') || arg === '-') && !consumed.has(at),
-  )
+  const value = (name: string) => values.get(name)
 
   if (flags.has('--version') || flags.has('-V')) {
     process.stdout.write(`${VERSION}\n`)
@@ -1314,30 +1352,14 @@ export async function main(argv: readonly string[]): Promise<number> {
   // default of 3. Someone writing `--attempts 0` to mean "just check, spend
   // nothing" got three paid calls.
   const attempts = value('--attempts')
-  if (attempts !== undefined && !/^[1-9]\d*$/.test(attempts)) {
+  if (
+    attempts !== undefined &&
+    (!/^[1-9]\d*$/.test(attempts) || !Number.isSafeInteger(Number(attempts)))
+  ) {
     process.stderr.write(`unmark: --attempts needs a whole number of tries, not "${attempts}"\n`)
     return 2
   }
 
-  // detect's three values, checked the same way: a wrong one is named and
-  // nothing is read, rather than quietly falling back to a default. A flag
-  // with no value at all is the same mistake: `--format` alone used to print
-  // text, which is the one format the caller had not asked for.
-  for (const name of [
-    '--format',
-    '--lang',
-    '--min-score',
-    '--pages',
-    '--source',
-    '--top',
-    '--register',
-    '--apply',
-  ]) {
-    if (flags.has(name) && value(name) === undefined) {
-      process.stderr.write(`unmark: ${name} needs a value\n`)
-      return 2
-    }
-  }
   const format = value('--format')
   if (format !== undefined && !['text', 'md', 'json'].includes(format)) {
     process.stderr.write(`unmark: --format takes text, md or json, not "${format}"\n`)
@@ -1358,7 +1380,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   }
 
   const top = value('--top')
-  if (top !== undefined && !/^[1-9]\d*$/.test(top)) {
+  if (top !== undefined && (!/^[1-9]\d*$/.test(top) || !Number.isSafeInteger(Number(top)))) {
     process.stderr.write(`unmark: --top needs a whole number of sentences, not "${top}"\n`)
     return 2
   }

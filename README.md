@@ -201,9 +201,13 @@ as the pixels are untouched, which is the whole of the commonest job. Once they
 are not, you choose PNG, JPEG or WebP with a quality slider, and the size shown
 is the size of a blob that was actually encoded, with the lossless figure beside
 it for comparison. It used to re-encode to PNG whatever went in, which turns a
-3 MB photograph into 20 MB. Formats are probed rather than assumed: `convertToBlob`
-answers a request it cannot satisfy with a PNG rather than an error, so WebKit is
-offered PNG and JPEG only instead of handing back a PNG named `.webp`.
+3 MB photograph into 20 MB. The page checks the actual encoded type before
+offering the download. If the browser cannot write the chosen format, it
+selects PNG and explains the change.
+
+**Switching tabs.** Text, Files and Image keep their work in memory, including
+undo history, while you switch sections or use the browser's Back and Forward
+buttons. Reloading the page clears that work. Download or copy results first.
 
 ## What leaves your device
 
@@ -308,6 +312,20 @@ unmark clean draft.md --humanise     # filler, pleasantries, signposting, decora
 unmark clean draft.md --plain        # both at once
 ```
 
+Use `--` before a name that starts with a dash, for example
+`unmark inspect -- -draft.txt`. Missing option values and extra filenames
+return 2 before the command reads input.
+
+With `--in-place --json`, both `clean` and `rewrite` report `writtenInPlace`.
+Only changed files are replaced. A rewrite must also pass verification.
+Prompts, refusals and rejected rewrites leave the source untouched.
+
+`inspect` and `clean` return 2 for unsupported or refused input. A confirmed
+mark found during a partial inspection still gives `inspect` exit code 1.
+`audit --json` lists skipped paths and reasons in `skipped`, separately from
+`files`. It checks the 64 MiB limit before reading each file. An incomplete
+audit returns 2 unless marks were found, in which case it returns 1.
+
 Zero dependencies — one file, no install step. Exit codes compose: `inspect`
 returns 1 when something `confirmed` is present, `audit` returns 1 when a tree is
 dirty, `detect` returns 1 on `likely_ai`, 3 when it abstains and 2 on a bad
@@ -388,12 +406,10 @@ Persian word is orthography, and so is the no-break space French puts before
 kept, with the reason attached. `--paranoid` strips them anyway and says that it
 will damage legitimate text.
 
-A file whose format is not recognised is reported as `unknown` and handed back
-byte for byte. That is not a smaller promise than cleaning it — it is a
-different one: the text path decodes UTF-8 and encodes it back, which is
-lossless for text and destructive for everything else, so an unrecognised file
-that fell into it came out with every invalid byte replaced and a report saying
-nothing was found.
+The browser offers the original download for unsupported or refused files.
+The CLI leaves them untouched and explains why. Text files must be valid
+UTF-8 throughout and contain no NUL bytes. Cleaning preserves an initial UTF-8
+signature. Text offsets refer to the decoded content after that signature.
 
 | Verdict                 | Means                                                                        |
 | ----------------------- | ---------------------------------------------------------------------------- |

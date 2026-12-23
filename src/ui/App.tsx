@@ -19,16 +19,14 @@ const isTabId = (value: string): value is TabId => TABS.some((tab) => tab.id ===
 
 /** The hash is the whole router: deep links work with no server rewrite. */
 function useHashTab(): [TabId, (next: TabId) => void] {
-  const [tab, setTab] = useState<TabId>(() => {
-    const fromHash = globalThis.location?.hash.slice(1) ?? ''
-    return isTabId(fromHash) ? fromHash : 'text'
-  })
+  const currentTab = (): TabId => {
+    const hash = globalThis.location?.hash.slice(1) ?? ''
+    return isTabId(hash) ? hash : 'text'
+  }
+  const [tab, setTab] = useState(currentTab)
 
   useEffect(() => {
-    const sync = () => {
-      const fromHash = globalThis.location.hash.slice(1)
-      if (isTabId(fromHash)) setTab(fromHash)
-    }
+    const sync = () => setTab(currentTab())
     globalThis.addEventListener('hashchange', sync)
     return () => globalThis.removeEventListener('hashchange', sync)
   }, [])
@@ -40,6 +38,14 @@ function useHashTab(): [TabId, (next: TabId) => void] {
       setTab(next)
     },
   ]
+}
+
+// Mount on the first visit only. Hidden panels retain their canvas, inputs,
+// history and pending work without putting any user data in browser storage.
+function Panel({ active, children }: { active: boolean; children: React.ReactNode }) {
+  const [visited, setVisited] = useState(active)
+  if (active && !visited) setVisited(true)
+  return visited ? <div hidden={!active}>{children}</div> : null
 }
 
 export function App() {
@@ -124,9 +130,15 @@ export function App() {
       </nav>
 
       <main className="flex-1 py-10">
-        {tab === 'text' ? <TextTab /> : undefined}
-        {tab === 'files' ? <FilesTab /> : undefined}
-        {tab === 'image' ? <ImageTab /> : undefined}
+        <Panel active={tab === 'text'}>
+          <TextTab />
+        </Panel>
+        <Panel active={tab === 'files'}>
+          <FilesTab />
+        </Panel>
+        <Panel active={tab === 'image'}>
+          <ImageTab />
+        </Panel>
       </main>
 
       <footer className="border-t border-[var(--color-rule)] py-6 text-xs text-[var(--color-muted)]">

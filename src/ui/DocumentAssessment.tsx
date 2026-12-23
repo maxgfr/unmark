@@ -10,7 +10,7 @@
 // Loaded lazily, when the reader opens it: the catalogues behind it are not
 // what most dropped images need.
 
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { printedPages, readProse, type Prose } from '../core/container/prose.ts'
 import { fileMarksFrom, withoutFolio, type PageText } from '../core/text/authorship/index.ts'
 import type { Finding } from '../core/report.ts'
@@ -30,6 +30,7 @@ export default function DocumentAssessment({
 }) {
   const [prose, setProse] = useState<Prose | undefined | null>(undefined)
   const [pages, setPages] = useState<{ name: string; pages: PageText[] } | undefined>()
+  const request = useRef(0)
   const [problem, setProblem] = useState('')
 
   useEffect(() => {
@@ -86,13 +87,19 @@ export default function DocumentAssessment({
 
   const choosePages = async (file: File | undefined) => {
     if (!file) return
-    const read = await printedPages(new Uint8Array(await file.arrayBuffer()))
-    if (!read) {
-      setProblem(`${file.name} is not a PDF.`)
-      return
-    }
+    const id = ++request.current
     setProblem('')
-    setPages({ name: file.name, pages: read })
+    try {
+      const read = await printedPages(new Uint8Array(await file.arrayBuffer()))
+      if (id !== request.current) return
+      if (!read?.some((page) => page.text.trim())) {
+        setProblem(file.name + ' has no readable PDF text. Choose a PDF with selectable text.')
+        return
+      }
+      setPages({ name: file.name, pages: read })
+    } catch {
+      if (id === request.current) setProblem(file.name + ' could not be read. Choose another PDF.')
+    }
   }
 
   return (
@@ -103,10 +110,18 @@ export default function DocumentAssessment({
           <input
             type="file"
             accept="application/pdf,.pdf"
-            onChange={(event) => void choosePages(event.target.files?.[0])}
+            onChange={(event) => {
+              void choosePages(event.target.files?.[0])
+              event.target.value = ''
+            }}
             className="text-xs"
           />
-          {problem ? <span className="ml-2 text-[var(--color-signal)]">{problem}</span> : undefined}
+          {pages ? <span className="ml-2">{pages.name}</span> : undefined}
+          {problem ? (
+            <span role="alert" className="ml-2 text-[var(--color-signal)]">
+              {problem}
+            </span>
+          ) : undefined}
         </label>
       ) : undefined}
       <Suspense fallback={<p className="text-xs text-[var(--color-muted)]">Reading the text…</p>}>

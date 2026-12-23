@@ -966,3 +966,97 @@ describe('detect --top and --register', () => {
     expect(await main(['detect', await file('a.md', text), '--top', 'x'])).toBe(2)
   })
 })
+
+describe('safe arguments and write-back', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it.each([
+    ['rewrite', '-', '--attempts', '--print-prompt'],
+    ['rewrite', '-', '--model', '--print-prompt'],
+    ['rewrite', '-', '--attempts=99999999999999999999'],
+    ['clean', '-', '--json=false'],
+    ['clean', '-', 'ignored.txt'],
+    ['sweep', '-', '--apply='],
+    ['detect', '-', '--lang=en', '--lang', 'fr'],
+    ['rewrite', '-', '--in-place'],
+  ])('rejects invalid arguments before reading input: %s %s %s', async (...args) => {
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    expect(await main(args)).toBe(2)
+    expect(stderr()).not.toBe('')
+    expect(stdout()).toBe('')
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('treats a flag after -- as the file name', async () => {
+    expect(await main(['inspect', '--', '--json'])).toBe(2)
+    expect(stderr()).toContain('ENOENT')
+    expect(stderr()).toContain('--json')
+  })
+
+  it('preserves the UTF-8 signature on stdout and on disk', async () => {
+    const path = await file('note.txt', '\uFEFFBon\u200bjour')
+    expect(await main(['clean', path])).toBe(0)
+    expect(stdout()).toBe('\uFEFFBonjour')
+    out = []
+    expect(await main(['clean', path, '--in-place', '--json'])).toBe(0)
+    expect(JSON.parse(stdout()).writtenInPlace).toBe(true)
+    expect(await readFile(path, 'utf8')).toBe('\uFEFFBonjour')
+    const before = await stat(path)
+    out = []
+    expect(await main(['clean', path, '--in-place', '--json'])).toBe(0)
+    expect(JSON.parse(stdout()).writtenInPlace).toBe(false)
+    expect((await stat(path)).ino).toBe(before.ino)
+  })
+
+  it('writes an accepted JSON rewrite only when it changed the file', async () => {
+    const path = await file('report.txt', '\uFEFFThe report arrived.')
+    vi.stubGlobal(
+      'fetch',
+      async () => new Response(JSON.stringify({ response: 'The report arrived today.' })),
+    )
+    const args = ['rewrite', path, '--json', '--in-place']
+    expect(await main(args)).toBe(0)
+    expect(JSON.parse(stdout())).toMatchObject({ kind: 'accepted', writtenInPlace: true })
+    expect(await readFile(path, 'utf8')).toBe('\uFEFFThe report arrived today.')
+    out = []
+    expect(await main(args)).toBe(0)
+    expect(JSON.parse(stdout()).writtenInPlace).toBe(false)
+  })
+
+  it('never writes a rejected rewrite or a prompt', async () => {
+    const path = await file('report.txt', 'The order includes 123 items.')
+    vi.stubGlobal(
+      'fetch',
+      async () => new Response(JSON.stringify({ response: 'The order includes 999 items.' })),
+    )
+    const args = ['rewrite', path, '--json', '--in-place']
+    expect(await main(args)).toBe(1)
+    expect(JSON.parse(stdout())).toMatchObject({ kind: 'rejected', writtenInPlace: false })
+    out = []
+    expect(await main([...args, '--print-prompt'])).toBe(0)
+    expect(JSON.parse(stdout())).toMatchObject({ kind: 'prompt', writtenInPlace: false })
+    expect(await readFile(path, 'utf8')).toBe('The order includes 123 items.')
+  })
+
+  it('reports a refused file separately, without replacing the original', async () => {
+    const path = await file('locked.pdf', pdf({ encrypted: true }))
+    const before = await stat(path)
+    expect(await main(['inspect', path])).toBe(2)
+    expect(stdout()).toContain('processing refused')
+    out = []
+    expect(await main(['clean', path, '--in-place', '--json'])).toBe(2)
+    expect(JSON.parse(stdout()).writtenInPlace).toBe(false)
+    expect((await stat(path)).ino).toBe(before.ino)
+    out = []
+    expect(await main(['audit', dir, '--json'])).toBe(2)
+    expect(JSON.parse(stdout())).toMatchObject({ files: [], skipped: [{ file: 'locked.pdf' }] })
+    out = []
+    await file('marked.txt', MARKED)
+    expect(await main(['audit', dir, '--json'])).toBe(1)
+    expect(JSON.parse(stdout())).toMatchObject({
+      files: [{ file: 'marked.txt' }],
+      skipped: [{ file: 'locked.pdf' }],
+    })
+  })
+})

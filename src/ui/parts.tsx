@@ -25,11 +25,13 @@ export function Section({
     // The first section in a column sits directly under the nav's own rule;
     // a second hairline 30px below it reads as a mistake, not a divider.
     <section className="border-t border-[var(--color-rule)] pt-4 first:border-t-0 first:pt-0">
-      <header className="mb-3 flex items-baseline justify-between gap-4">
-        <h2 className="text-[11px] font-medium tracking-[0.14em] text-[var(--color-muted)] uppercase">
+      <header className="mb-3 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-2">
+        <h2 className="min-w-0 [overflow-wrap:anywhere] text-[11px] font-medium tracking-[0.14em] text-[var(--color-muted)] uppercase">
           {title}
         </h2>
-        {aside ? <div className="text-xs text-[var(--color-muted)]">{aside}</div> : undefined}
+        {aside ? (
+          <div className="min-w-0 max-w-full text-xs text-[var(--color-muted)]">{aside}</div>
+        ) : undefined}
       </header>
       {children}
     </section>
@@ -179,12 +181,12 @@ export function FindingsTable({
               <p className="flex flex-wrap items-baseline gap-x-2 text-sm text-[var(--color-bone)]">
                 <span className="font-medium">{KIND_LABEL[row.kind]}</span>
                 <span className={`font-mono text-xs ${VERDICT_STYLE[row.verdict]}`}>
-                  {VERDICT_LABEL[row.verdict]}
+                  {row.refusal ? 'not processed' : VERDICT_LABEL[row.verdict]}
                 </span>
                 <Location finding={row} />
               </p>
               <p className="mt-0.5 text-sm text-[var(--color-muted)]">{row.label}</p>
-              {row.evidence ? (
+              {row.evidence && row.evidence !== row.preserved ? (
                 <p className="mt-1 font-mono text-xs break-all text-[var(--color-bone)]">
                   {row.evidence}
                 </p>
@@ -241,12 +243,20 @@ export function CopyButton({
   const [state, setState] = useState<'' | 'done' | 'failed'>('')
   const clear = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
-  // The timer outlives the component otherwise, and fires setState into
-  // nothing. Cheap to hold, and this is the one control here with a timer.
-  useEffect(() => () => clearTimeout(clear.current), [])
+  const request = useRef({ id: 0 })
+  useEffect(() => {
+    setState('')
+    const active = request.current
+    return () => {
+      active.id++
+      clearTimeout(clear.current)
+    }
+  }, [value])
 
   const copy = useCallback(() => {
+    const id = ++request.current.id
     const flash = (next: 'done' | 'failed') => {
+      if (id !== request.current.id) return
       setState(next)
       clearTimeout(clear.current)
       clear.current = setTimeout(() => setState(''), 1600)
@@ -271,6 +281,7 @@ export function CopyButton({
     <button
       type="button"
       onClick={copy}
+      aria-live="polite"
       disabled={disabled || value.length === 0}
       title={
         state === 'failed'

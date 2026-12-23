@@ -184,7 +184,9 @@ specified, and the conservative direction is the right one.
 | **Text**     | invisible carriers, stego payloads, chat-window residue                        |
 
 JSON-LD is only removed when it matches **both** a provenance key and a software
-creator. Ordinary Article or Product schema is kept.
+creator. Ordinary Article or Product schema is kept. The text pass preserves
+script and style bodies and SVG CDATA. Markdown cleanup only strips clear
+single-line, top-level scalar fields. Nested and multiline YAML stays intact.
 
 Across every text format, and on by default because these are marks rather than
 style: `?utm_source=chatgpt.com` and its family on cited links, the `【4:0†source】`

@@ -19,7 +19,7 @@
 // Loaded lazily, and only once the section is opened: the catalogues and the
 // language models behind it are not what most visits to the Text tab need.
 
-import { useMemo, useState } from 'react'
+import { useId, useMemo, useState } from 'react'
 import {
   ABSENCE_NOTE,
   coverageSentence,
@@ -101,6 +101,7 @@ export default function Authorship({
   // offsets address the text as it was.
   const assessed = useStable(text, 400)
   const stale = assessed !== text
+  const registerId = useId()
   const [registerChoice, setRegisterChoice] = useState<RegisterChoice>('auto')
   const [top, setTop] = useState(false)
   const register = useMemo(
@@ -168,7 +169,7 @@ export default function Authorship({
 
       <div className="flex flex-wrap items-center gap-4">
         <Choice
-          name="register"
+          name={registerId}
           label="Register"
           value={registerChoice}
           options={[
@@ -495,6 +496,7 @@ function Sweep({
   stale: boolean
 }) {
   const [open, setOpen] = useState(false)
+  const rewritesId = useId()
   const [pasted, setPasted] = useState('')
   const [applied, setApplied] = useState<{ id: string; rewrite: string }[]>([])
   const [problem, setProblem] = useState('')
@@ -564,11 +566,11 @@ function Sweep({
             <CopyButton value={sweepPrompt(rows)} label="Copy prompt for rewrites" />
           </div>
           <div className="flex flex-col gap-1">
-            <label htmlFor="sweep-rewrites" className="text-[var(--color-muted)]">
+            <label htmlFor={rewritesId} className="text-[var(--color-muted)]">
               Rewrites from an agent, pasted back as JSON — each is checked before it is shown
             </label>
             <textarea
-              id="sweep-rewrites"
+              id={rewritesId}
               value={pasted}
               onChange={(event) => setPasted(event.target.value)}
               rows={3}

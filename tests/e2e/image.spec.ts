@@ -388,3 +388,111 @@ test('a loaded image can be replaced through the visible file chooser', async ({
   await expect(page.getByRole('heading', { name: 'second.jpg', exact: true })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'first.jpg', exact: true })).toHaveCount(0)
 })
+
+test('history and tab switches keep all three workspaces until reload', async ({ page }) => {
+  await page.goto('./')
+  const tab = (name: string) =>
+    page.getByRole('navigation').getByRole('button', { name, exact: true })
+  const input = page.getByLabel('Text to inspect')
+  await input.fill('Bon\u200bjour')
+  await page.getByRole('button', { name: 'Clean text', exact: true }).click()
+  await tab('Files').press('Enter')
+  const name = 'document'.repeat(22) + '.txt'
+  await page.setInputFiles('input[multiple]', {
+    name,
+    mimeType: 'text/plain',
+    buffer: Buffer.from('Example'),
+  })
+  await expect(page.getByRole('heading', { name })).toBeVisible()
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    ),
+  ).toBeLessThanOrEqual(1)
+  await page.goBack()
+  await expect(input).toBeVisible()
+  await expect(input).toHaveValue('Bon\u200bjour')
+  await expect(page.locator('output[aria-label="Cleaned text"]')).toHaveText('Bonjour')
+  await page.goForward()
+  await expect(page.getByRole('heading', { name })).toBeVisible()
+  await tab('Image').click()
+  await page.setInputFiles('input[accept="image/*"]', {
+    name: 'picture.png',
+    mimeType: 'image/png',
+    buffer: await makeBanded(page),
+  })
+  await expect(page.locator('canvas')).toBeVisible()
+  const panel = page.locator('section', { has: page.getByRole('heading', { name: 'Download' }) })
+  await pick(panel, 'Re-encode')
+  await tab('Text').click()
+  await page.getByRole('button', { name: 'Undo', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Copy cleaned text' })).toBeDisabled()
+  await tab('Image').click()
+  await expect(page.getByRole('heading', { name: 'picture.png' })).toBeVisible()
+  await expect(panel.getByRole('radio', { name: 'Re-encode' })).toBeChecked()
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'Drop an image' })).toBeVisible()
+  await tab('Text').click()
+  await expect(input).toHaveValue('')
+})
+
+test('an earlier image read cannot replace a newer image or report an old error', async ({
+  page,
+}) => {
+  await page.goto('./#image')
+  const buffer = await makeBanded(page)
+  await page.evaluate(() => {
+    const read = File.prototype.arrayBuffer
+    File.prototype.arrayBuffer = function () {
+      if (this.name !== 'slow.png') return read.call(this)
+      return new Promise<ArrayBuffer>((_, reject) => {
+        window.addEventListener('finish-old-read', () => reject(new Error('old error')), {
+          once: true,
+        })
+      })
+    }
+  })
+  const load = (name: string) =>
+    page.setInputFiles('input[accept="image/*"]', { name, mimeType: 'image/png', buffer })
+  await load('slow.png')
+  await expect(page.getByText('Reading image…')).toBeVisible()
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await expect(page.getByText('Reading image…')).toHaveCount(0)
+  await load('slow.png')
+  await load('new.png')
+  await expect(page.getByRole('heading', { name: 'new.png' })).toBeVisible()
+  await page.evaluate(() => window.dispatchEvent(new Event('finish-old-read')))
+  await page.getByRole('button', { name: 'Text', exact: true }).click()
+  await page.getByRole('button', { name: 'Image', exact: true }).click()
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'new.png' })).toBeVisible()
+})
+
+test('an unavailable default encoder falls back to a real PNG', async ({ page }) => {
+  await page.goto('./')
+  const buffer = await makePhoto(page)
+  await page.evaluate(() => {
+    const encode = OffscreenCanvas.prototype.convertToBlob
+    OffscreenCanvas.prototype.convertToBlob = function () {
+      return encode.call(this, { type: 'image/png' })
+    }
+  })
+  await page.getByRole('button', { name: 'Image', exact: true }).click()
+  await page.setInputFiles('input[accept="image/*"]', {
+    name: 'photo.jpg',
+    mimeType: 'image/jpeg',
+    buffer,
+  })
+  const panel = page.locator('section', { has: page.getByRole('heading', { name: 'Download' }) })
+  await pick(panel, 'Re-encode')
+  await expect(panel.getByText(/PNG is selected instead/)).toBeVisible()
+  await expect(panel.getByRole('radio', { name: 'PNG' })).toBeChecked()
+  const [file] = await Promise.all([
+    page.waitForEvent('download'),
+    panel.getByRole('button', { name: 'Download' }).click(),
+  ])
+  expect(file.suggestedFilename()).toBe('photo-unmarked.png')
+  const path = await file.path()
+  const bytes = await import('node:fs/promises').then((fs) => fs.readFile(path))
+  expect([...bytes.subarray(0, 4)]).toEqual([137, 80, 78, 71])
+})

@@ -22,165 +22,163 @@ export interface TextCleanResult {
    * output can have its offsets read back into the file as it arrived.
    */
   splices: Splice[]
+  /** Ranges in the edited string that must survive the subsequent prose pass. */
+  protectedRanges?: { start: number; end: number }[]
 }
 
-interface Rule {
-  pattern: RegExp
-  kind: FindingKind
-  verdict: Verdict
-  label: string
-  /** Pull the part worth quoting out of the match. */
-  evidence?: (match: RegExpExecArray) => string | undefined
-  /**
-   * Second look at a match before acting on it, for rules whose pattern has to
-   * be broad. The JSON-LD rule matches every ld+json block because a regex
-   * cannot ask what is inside the JSON; this is where that question gets asked.
-   */
-  applies?: (match: RegExpExecArray) => boolean
-}
+// Consume a whole tag, including quoted values, before looking for another
+// tag. Attributes in examples, scripts and other attribute values are prose.
+function cleanMarkup(text: string, svg: boolean): TextCleanResult {
+  const findings: Finding[] = []
+  const splices: Splice[] = []
+  const protectedRanges: { start: number; end: number }[] = []
+  let removed = 0
+  const protect = (start: number, end: number) => {
+    protectedRanges.push({ start: start - removed, end: end - removed })
+  }
+  function remove(
+    start: number,
+    end: number,
+    label: string,
+    verdict: Verdict,
+    kind: FindingKind = 'generator_tag',
+    evidence = text.slice(start, end),
+  ) {
+    findings.push({
+      kind,
+      verdict,
+      label,
+      offset: start,
+      length: end - start,
+      ...(evidence ? { evidence: snippet(evidence) } : {}),
+    })
+    removed += end - start
+    splices.push({ start, end, to: '' })
+  }
 
-/**
- * Findings report offsets into the *original* document, which is what an
- * interface showing the reader where a mark is needs.
- */
-function applyRules(text: string, rules: readonly Rule[]): TextCleanResult {
-  const hits: { start: number; end: number; finding: Finding }[] = []
-
-  for (const rule of rules) {
-    const pattern = new RegExp(rule.pattern.source, rule.pattern.flags)
-    let match: RegExpExecArray | null
-    while ((match = pattern.exec(text)) !== null) {
-      if (match[0].length === 0) {
-        pattern.lastIndex += 1
+  const tag = /<([a-z][\w:.-]*)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/iy
+  const attr = /\s+([^\s"'=<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\x60]+)))?/gy
+  let cursor = 0
+  while (cursor < text.length) {
+    const start = text.indexOf('<', cursor)
+    if (start < 0) break
+    cursor = start + 1
+    if (text.startsWith('<!--', start)) {
+      const end = text.indexOf('-->', start + 4)
+      if (end < 0) break
+      cursor = end + 3
+      if (/\b(?:generator|generated (?:by|with)|created with)\b/i.test(text.slice(start + 4, end)))
+        remove(start, cursor, 'Generator comment', 'informational')
+      continue
+    }
+    if (text.startsWith('<![CDATA[', start)) {
+      const end = text.indexOf(']]>', start + 9)
+      if (end < 0) break
+      cursor = end + 3
+      protect(start, cursor)
+      continue
+    }
+    if (svg && text.startsWith('<?xpacket', start)) {
+      const close = /<\?xpacket\s+end\b[^>]*\?>/gi
+      close.lastIndex = cursor
+      if (!close.exec(text)) break
+      cursor = close.lastIndex
+      remove(start, cursor, 'XMP packet', 'probable', 'xmp')
+      continue
+    }
+    tag.lastIndex = start
+    const match = tag.exec(text)
+    if (!match?.[1]) {
+      // Do not guess where a malformed opening tag or quoted string ends.
+      if (/[a-z]/i.test(text[cursor] ?? '')) break
+      continue
+    }
+    cursor = tag.lastIndex
+    const name = match[1].toLowerCase()
+    const attrs = new Map<string, string>()
+    const marks: [number, number][] = []
+    attr.lastIndex = start + 1 + name.length
+    while (attr.lastIndex < cursor) {
+      const item = attr.exec(text)
+      if (!item?.[1]) break
+      const key = item[1].toLowerCase()
+      const value = item[2] ?? item[3] ?? item[4]
+      if (!attrs.has(key)) attrs.set(key, value ?? '')
+      if (/^data-ai(?:-[\w-]+)?$/.test(key) && value !== undefined)
+        marks.push([item.index, attr.lastIndex])
+    }
+    if (!svg && name === 'meta') {
+      const meta = attrs.get('name')?.toLowerCase()
+      if (meta === 'generator') {
+        remove(
+          start,
+          cursor,
+          '<meta name="generator">',
+          'informational',
+          'generator_tag',
+          attrs.get('content') ?? '',
+        )
         continue
       }
-      if (rule.applies && !rule.applies(match)) continue
-      const evidence = rule.evidence?.(match)
-      hits.push({
-        start: match.index,
-        end: match.index + match[0].length,
-        finding: {
-          kind: rule.kind,
-          verdict: rule.verdict,
-          offset: match.index,
-          length: match[0].length,
-          label: rule.label,
-          ...(evidence ? { evidence: snippet(evidence) } : {}),
-        },
-      })
+      if (meta && /^[a-z-]*ai-generated$/.test(meta)) {
+        remove(start, cursor, '<meta> AI-generated declaration', 'confirmed')
+        continue
+      }
     }
+    const metadata = svg && (name === 'metadata' || name === 'x:xmpmeta')
+    const raw = /^(?:script|style|textarea|title|xmp|iframe|noembed|noframes)$/.test(name)
+    const bodyStart = cursor
+    if ((metadata || raw) && !(svg && match[0].endsWith('/>'))) {
+      const close = new RegExp('</' + name + '\\s*>', 'gi')
+      close.lastIndex = cursor
+      const end = close.exec(text)
+      if (!end) {
+        protect(start, text.length)
+        break
+      }
+      const content = text.slice(cursor, end.index)
+      cursor = close.lastIndex
+      if (metadata) {
+        if (name === 'metadata')
+          remove(start, cursor, '<metadata> block', 'informational', 'doc_property')
+        else remove(start, cursor, 'XMP metadata element', 'probable', 'xmp')
+        continue
+      }
+      if (
+        !svg &&
+        name === 'script' &&
+        attrs.get('type')?.toLowerCase() === 'application/ld+json' &&
+        softwareProvenance(content)
+      ) {
+        remove(start, cursor, 'JSON-LD provenance block', 'probable')
+        continue
+      }
+    }
+    for (const [from, to] of marks) remove(from, to, 'data-ai attribute', 'probable')
+    if (cursor > bodyStart && (name === 'script' || name === 'style')) protect(bodyStart, cursor)
   }
-
-  // Overlapping matches would splice each other apart; the outermost wins.
-  hits.sort((a, b) => a.start - b.start || b.end - a.end)
-  const chosen: typeof hits = []
-  let reach = -1
-  for (const hit of hits) {
-    if (hit.start < reach) continue
-    chosen.push(hit)
-    reach = hit.end
-  }
-
-  const splices = chosen.map((hit) => ({ start: hit.start, end: hit.end, to: '' }))
   return {
     output: splice(text, splices).text,
-    findings: chosen.map((hit) => hit.finding),
+    findings,
     splices,
+    ...(protectedRanges.length ? { protectedRanges } : {}),
   }
 }
 
-const GENERATOR_COMMENT =
-  /<!--[^>]*?(?:generator|generated (?:by|with)|created with)[\s\S]*?-->\s*/gi
+// An organisation elsewhere in a schema does not identify a software creator.
+function softwareProvenance(content: string): boolean {
+  try {
+    const data = JSON.parse(content)
+    return ['generator', 'creator', 'producer', 'softwareApplication', 'isBasedOn'].some(
+      (key) => data?.[key]?.['@type'] === 'SoftwareApplication',
+    )
+  } catch {
+    return false
+  }
+}
 
-const DATA_AI_ATTRIBUTE = /\s+data-ai(?:-[a-z0-9-]+)?=(?:"[^"]*"|'[^']*'|[^\s>]+)/gi
-
-// What makes a JSON-LD block a provenance claim rather than page structure:
-// it has to name a producing tool *and* say that tool is software.
-const PROVENANCE_KEY = /"(?:generator|creator|producer|softwareApplication|isBasedOn)"/i
-const SOFTWARE_CREATOR = /SoftwareApplication|Organization/i
-
-const SVG_RULES: Rule[] = [
-  {
-    pattern: /<metadata\b[\s\S]*?<\/metadata>\s*/gi,
-    kind: 'doc_property',
-    verdict: 'informational',
-    label: '<metadata> block',
-    evidence: (m) => m[0],
-  },
-  {
-    pattern: /<\?xpacket\b[\s\S]*?<\?xpacket end[^>]*\?>\s*/gi,
-    kind: 'xmp',
-    verdict: 'probable',
-    label: 'XMP packet',
-    evidence: (m) => m[0],
-  },
-  {
-    pattern: /<x:xmpmeta\b[\s\S]*?<\/x:xmpmeta>\s*/gi,
-    kind: 'xmp',
-    verdict: 'probable',
-    label: 'XMP metadata element',
-    evidence: (m) => m[0],
-  },
-  {
-    pattern: GENERATOR_COMMENT,
-    kind: 'generator_tag',
-    verdict: 'informational',
-    label: 'Generator comment',
-    evidence: (m) => m[0],
-  },
-  {
-    pattern: DATA_AI_ATTRIBUTE,
-    kind: 'generator_tag',
-    verdict: 'probable',
-    label: 'data-ai attribute',
-    evidence: (m) => m[0],
-  },
-]
-
-const HTML_RULES: Rule[] = [
-  {
-    pattern: /<meta\b[^>]*\bname=["']generator["'][^>]*>\s*/gi,
-    kind: 'generator_tag',
-    verdict: 'informational',
-    label: '<meta name="generator">',
-    evidence: (m) => /content=["']([^"']*)["']/i.exec(m[0])?.[1],
-  },
-  {
-    pattern: /<meta\b[^>]*\bname=["'][a-z-]*ai-generated["'][^>]*>\s*/gi,
-    kind: 'generator_tag',
-    verdict: 'confirmed',
-    label: '<meta> AI-generated declaration',
-    evidence: (m) => m[0],
-  },
-  {
-    // Matches every ld+json block, then `applies` decides. A blanket strip
-    // would take out a site's Article, Product and Breadcrumb schema, which is
-    // structured data the page depends on and has nothing to do with origin.
-    pattern: /<script\b[^>]*type=["']application\/ld\+json["'][^>]*>[\s\S]*?<\/script>\s*/gi,
-    kind: 'generator_tag',
-    verdict: 'probable',
-    label: 'JSON-LD provenance block',
-    applies: (m) => PROVENANCE_KEY.test(m[0]) && SOFTWARE_CREATOR.test(m[0]),
-    evidence: (m) => m[0],
-  },
-  {
-    pattern: GENERATOR_COMMENT,
-    kind: 'generator_tag',
-    verdict: 'informational',
-    label: 'Generator comment',
-    evidence: (m) => m[0],
-  },
-  {
-    pattern: DATA_AI_ATTRIBUTE,
-    kind: 'generator_tag',
-    verdict: 'probable',
-    label: 'data-ai attribute',
-    evidence: (m) => m[0],
-  },
-]
-
-export const cleanSvg = (text: string): TextCleanResult => applyRules(text, SVG_RULES)
-export const cleanHtml = (text: string): TextCleanResult => applyRules(text, HTML_RULES)
+export const cleanSvg = (text: string): TextCleanResult => cleanMarkup(text, true)
+export const cleanHtml = (text: string): TextCleanResult => cleanMarkup(text, false)
 
 // Frontmatter keys that record which tool wrote the document.
 const AI_FRONTMATTER_KEY =
@@ -192,37 +190,43 @@ const AI_FRONTMATTER_KEY =
  * the author's own metadata.
  */
 export function cleanMarkdown(text: string): TextCleanResult {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---(\r?\n|$)/.exec(text)
-  if (!match?.[1]) return { output: text, findings: [], splices: [] }
+  const unchanged = { output: text, findings: [], splices: [] }
+  const header = /^---\r?\n/.exec(text)
+  if (!header) return unchanged
+  const close = /^---\r?$/gm
+  close.lastIndex = header[0].length
+  const end = close.exec(text)
+  if (!end) return unchanged
 
   const findings: Finding[] = []
   const splices: Splice[] = []
-  // Past the opening delimiter, which is `---\n` or `---\r\n`.
-  const blockStart = text.startsWith('---\r\n') ? 5 : 4
-  const lines = match[1].split('\n')
-
-  let cursor = blockStart
-  for (const line of lines) {
-    if (AI_FRONTMATTER_KEY.test(line.trim())) {
-      findings.push({
-        kind: 'doc_property',
-        verdict: 'probable',
-        offset: cursor,
-        length: line.length,
-        label: 'AI provenance key in frontmatter',
-        evidence: snippet(line),
-        replacement: '',
-      })
-      // The line and the newline that ends it. Cut as spans rather than by
-      // rebuilding the block from the lines that survived: the rebuild wrote
-      // `---\n` back whatever had been there, so a CRLF document came out with
-      // its frontmatter delimiters silently converted and every other line
-      // still CRLF. It also left nothing to build a frame from.
-      splices.push({ start: cursor, end: cursor + line.length + 1, to: '' })
-    }
-    cursor += line.length + 1
+  const block = text.slice(header[0].length, end.index)
+  const lines = [...block.matchAll(/([^\n]*)\n/g)]
+  // Horizontal rules can also surround ordinary paragraphs.
+  if (lines.some((line) => !/^(?:\s|#|[\w.$-]+\s*:|- |$)/.test(line[1] ?? ''))) return unchanged
+  for (const [index, match] of lines.entries()) {
+    const line = (match[1] ?? '').replace(/\r$/, '')
+    if (!AI_FRONTMATTER_KEY.test(line)) continue
+    // A nested key or continuation belongs to its parent. Only edit a
+    // complete, single-line scalar. Leave ambiguous YAML intact.
+    const value = line.slice(line.indexOf(':') + 1).trim()
+    if (!value || /^[#|>{[&*!]/.test(value)) continue
+    if (/^['"]/.test(value) && !/^(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')\s*(?:#.*)?$/.test(value))
+      continue
+    let next = index + 1
+    while (next < lines.length && !lines[next]?.[1]?.trim()) next++
+    if (/^\s+\S/.test(lines[next]?.[1] ?? '')) continue
+    const offset = header[0].length + match.index
+    findings.push({
+      kind: 'doc_property',
+      verdict: 'probable',
+      offset,
+      length: line.length,
+      label: 'AI provenance key in frontmatter',
+      evidence: snippet(line),
+      replacement: '',
+    })
+    splices.push({ start: offset, end: offset + match[0].length, to: '' })
   }
-
-  if (findings.length === 0) return { output: text, findings: [], splices: [] }
   return { output: splice(text, splices).text, findings, splices }
 }

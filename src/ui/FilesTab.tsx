@@ -47,6 +47,10 @@ function Assessment({ entry }: { entry: Entry }) {
   )
 }
 
+function originalOnly(entry: Entry) {
+  return entry.format === 'unknown' || entry.preserved.some((finding) => finding.refusal)
+}
+
 interface Entry {
   id: string
   name: string
@@ -196,9 +200,11 @@ export function FilesTab() {
    * message and eighteen rows, with no way to tell which two were missing
    * except counting rows against the folder.
    */
-  const [errors, setErrors] = useState<string[]>([])
+  const [errors, setErrors] = useState<{ id: string; message: string }[]>([])
   const picker = useRef<HTMLInputElement>(null)
   const counter = useRef(0)
+  const [pending, setPending] = useState(0)
+  const queue = useRef(Promise.resolve())
   /**
    * Which finding is open.
    *
@@ -209,36 +215,44 @@ export function FilesTab() {
    */
   const [open, setOpen] = useState<Opened | undefined>(undefined)
 
-  const accept = useCallback(async (files: readonly File[]) => {
-    setErrors([])
-    // One file at a time: a dropped batch appears in the report as it is read,
-    // and a DOCX that fails to parse does not take the rest of the batch with it.
-    for (const file of files) {
-      try {
-        const input = new Uint8Array(await file.arrayBuffer())
-        const result = await cleanContainer(input, file.name)
-        counter.current += 1
-        setEntries((current) => [
-          {
-            id: `${file.name}-${counter.current}`,
-            name: file.name,
-            format: result.format,
-            findings: result.findings,
-            preserved: result.preserved,
-            before: input.length,
-            after: result.output.length,
-            output: result.output,
-            input: input.length <= KEEPABLE ? input : undefined,
-            textual: result.textual,
-            coverage: result.coverage ?? [],
-          },
-          ...current,
-        ])
-      } catch (cause) {
-        const why = cause instanceof Error ? cause.message : 'unknown error'
-        setErrors((current) => [...current, `${file.name} could not be read: ${why}`])
+  const accept = useCallback((files: readonly File[]) => {
+    if (!files.length) return
+    setPending((count) => count + files.length)
+    queue.current = queue.current.then(async () => {
+      // One file at a time: a dropped batch appears in the report as it is read,
+      // and a DOCX that fails to parse does not take the rest of the batch with it.
+      for (const file of files) {
+        const id = String(++counter.current)
+        try {
+          const input = new Uint8Array(await file.arrayBuffer())
+          const result = await cleanContainer(input, file.name)
+          setEntries((current) => [
+            {
+              id,
+              name: file.name,
+              format: result.format,
+              findings: result.findings,
+              preserved: result.preserved,
+              before: input.length,
+              after: result.output.length,
+              output: result.output,
+              input: input.length <= KEEPABLE ? input : undefined,
+              textual: result.textual,
+              coverage: result.coverage ?? [],
+            },
+            ...current,
+          ])
+        } catch (cause) {
+          const why = cause instanceof Error ? cause.message : 'unknown error'
+          setErrors((current) => [
+            ...current,
+            { id, message: `${file.name} could not be read: ${why}` },
+          ])
+        } finally {
+          setPending((count) => count - 1)
+        }
       }
-    }
+    })
   }, [])
 
   // A Blob URL, revoked on the next task: the file never leaves the tab, and
@@ -248,7 +262,7 @@ export function FilesTab() {
   const download = useCallback((entry: Entry) => {
     saveBlob(
       new Blob([entry.output as BlobPart]),
-      entry.format === 'unknown' ? entry.name : cleanedName(entry.name),
+      originalOnly(entry) ? entry.name : cleanedName(entry.name),
     )
   }, [])
 
@@ -303,11 +317,21 @@ export function FilesTab() {
           />
         </div>
 
+        {pending > 0 ? (
+          <output className="mt-3 block text-sm">Processing files · {pending} remaining</output>
+        ) : undefined}
         {errors.length > 0 ? (
           <ul role="alert" className="mt-3 font-mono text-xs text-[var(--color-signal)]">
-            {errors.map((message) => (
-              <li key={message}>{message}</li>
+            {errors.map(({ id, message }) => (
+              <li className="[overflow-wrap:anywhere]" key={id}>
+                {message}
+              </li>
             ))}
+            <li>
+              <button type="button" className="underline" onClick={() => setErrors([])}>
+                Dismiss errors
+              </button>
+            </li>
           </ul>
         ) : undefined}
       </Section>
@@ -317,7 +341,7 @@ export function FilesTab() {
           key={entry.id}
           title={entry.name}
           aside={
-            <span className="flex items-center gap-3">
+            <span className="flex flex-wrap items-center gap-3">
               <span className="tnum font-mono">
                 {entry.format} · {bytes(entry.before)} → {bytes(entry.after)}
               </span>
@@ -327,7 +351,7 @@ export function FilesTab() {
                 className="inline-flex items-center gap-1.5 rounded-md border border-[var(--color-rule)] px-2.5 py-1 text-xs text-[var(--color-bone)] transition-colors duration-150 hover:border-[var(--color-rule-bright)] hover:bg-[var(--color-panel)]"
               >
                 <IconDownload />
-                {entry.format === 'unknown' ? 'Download original' : 'Download cleaned'}
+                {originalOnly(entry) ? 'Download original' : 'Download cleaned'}
               </button>
               <button
                 type="button"
@@ -349,7 +373,9 @@ export function FilesTab() {
               findings={[...entry.findings, ...entry.preserved]}
               onLocate={(row) => {
                 setOpen((current) =>
-                  current?.id === entry.id && current.offset === row.offset
+                  current?.id === entry.id &&
+                  current.offset === row.offset &&
+                  current.where === row.where
                     ? undefined
                     : {
                         id: entry.id,

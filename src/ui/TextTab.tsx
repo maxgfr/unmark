@@ -35,7 +35,9 @@ export function TextTab() {
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
   // A download started from the model panel owns the worker until it lands.
-  const preparing = useModelState().phase === 'loading' && !busy
+  const [managing, setManaging] = useState(false)
+  const model = useModelState()
+  const preparing = managing || (model.phase === 'loading' && !busy)
   const [selected, setSelected] = useState<number>()
   const field = useRef<HTMLTextAreaElement>(null)
   const active = useRef<AbortController | undefined>(undefined)
@@ -75,9 +77,9 @@ export function TextTab() {
     setOptions((current) => ({ ...current, [name]: value }))
   }
   const checkSupport = () => {
-    void import('../text-model/client.ts').then(async ({ canDeepClean }) =>
-      setSupported(await canDeepClean()),
-    )
+    void import('../text-model/client.ts')
+      .then(async ({ canDeepClean }) => setSupported(await canDeepClean()))
+      .catch(() => setSupported(false))
   }
   const chooseMode = (value: CleaningMode) => {
     invalidate()
@@ -107,7 +109,7 @@ export function TextTab() {
     setHistory((items) => items.slice(0, -1))
   }
   const clean = async () => {
-    if (!input || !settled || busy) return
+    if (!input || !settled || busy || preparing) return
     remember()
     const controller = new AbortController()
     active.current = controller
@@ -348,7 +350,14 @@ export function TextTab() {
                   </Toggle>
                 </>
               )}
-              <ModelPanel busy={busy} supported={supported} refresh={opened} onNote={setStatus} />
+              <ModelPanel
+                working={managing}
+                setWorking={setManaging}
+                busy={busy}
+                supported={supported}
+                refresh={opened}
+                onNote={setStatus}
+              />
             </div>
           </details>
         </Section>

@@ -123,3 +123,41 @@ describe('cleanMarkdown', () => {
     expect(cleanMarkdown(once.output).output).toBe(once.output)
   })
 })
+
+describe('preserve user content during metadata edits', () => {
+  it('only removes real attributes and tags', () => {
+    const html = [
+      '<p>Type data-ai="hello" here</p>',
+      '<meta data-name="generator" content="Company">',
+      '<p title=\'a > b data-ai="example"\'>ok</p>',
+      '<script>const text = \'<meta name="generator">\'</script>',
+      '<textarea><meta name="generator"></textarea>',
+      '<script type="application/ld+json">{"creator":{"@type":"Organization"}}</script>',
+    ].join('')
+    const result = cleanHtml(html + '<b data-ai-model = "x > y">ok</b>')
+    expect(result.output).toBe(html + '<b>ok</b>')
+    expect(result.findings).toHaveLength(1)
+    expect(result.findings[0]?.offset).toBe(html.length + 2)
+  })
+
+  it('keeps literal SVG text, CDATA and script examples', () => {
+    const svg =
+      '<svg><text>Use data-ai="hello" here</text><![CDATA[<metadata>example</metadata>]]><script>"<metadata>demo</metadata>"</script></svg>'
+    expect(cleanSvg(svg).output).toBe(svg)
+  })
+
+  it('does not interpret ordinary text between two horizontal rules as YAML', () => {
+    const text = '---\nA short glossary.\nmodel: an example\n---\n'
+    expect(cleanMarkdown(text).output).toBe(text)
+  })
+
+  it('retains nested and multiline YAML and the original line endings', () => {
+    const keep =
+      '---\r\ntitle: T\r\nsummary: |\r\n  model: free choice\r\nmodel:\r\n  name: Something\r\ntool: >\r\n  one\r\n  two\r\n'
+    const tail = '---\r\nBody'
+    const result = cleanMarkdown(keep + 'generator: build\r\n' + tail)
+    expect(result.output).toBe(keep + tail)
+    expect(result.findings[0]?.offset).toBe(keep.length)
+    expect(cleanMarkdown(result.output).output).toBe(result.output)
+  })
+})
