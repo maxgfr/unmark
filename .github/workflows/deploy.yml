@@ -36,7 +36,13 @@ jobs:
       - name: Fetch pinned assets
         run: pnpm assets
 
+      # The path the site is served from: empty on its own domain, /<repo> without.
+      - id: pages
+        uses: actions/configure-pages@v5
+
       - run: pnpm build
+        env:
+          BASE: ${{ steps.pages.outputs.base_path }}/
 
       # A deploy must not be able to ship what CI would have rejected. Both
       # gates run: one walks the built bundle for outbound origins, the other
@@ -44,8 +50,6 @@ jobs:
       # reach the code that calls a model.
       - name: Privacy gates
         run: pnpm check:network && pnpm check:imports
-
-      - uses: actions/configure-pages@v5
 
       - uses: actions/upload-pages-artifact@v3
         with:
