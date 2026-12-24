@@ -1,6 +1,6 @@
 # unmark
 
-**[maxgfr.github.io/unmark](https://maxgfr.github.io/unmark/)** — find, decode and
+**[unmark.maxgfr.fr](https://unmark.maxgfr.fr/)** — find, decode and
 remove watermarks and provenance marks, in your browser or from your terminal.
 
 Invisible characters in text. Metadata in files. Watermarks drawn into images.

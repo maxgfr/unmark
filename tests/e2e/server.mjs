@@ -16,7 +16,7 @@ import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 import { extname, join, normalize } from 'node:path'
 
-export const BASE = '/unmark/'
+export const BASE = '/'
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8',

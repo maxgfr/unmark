@@ -376,7 +376,7 @@ for (const mode of ['deep', 'ultra'] as const) {
 const entriesFor = (files: readonly string[]) =>
   files.map((file) => ({
     scope: cacheScopeOf(file),
-    url: new URL(`${MODEL_BASE}${file}`, 'http://localhost:4179/unmark/').href,
+    url: new URL(`${MODEL_BASE}${file}`, 'http://localhost:4179/').href,
   }))
 
 test('the model panel reports the model, device, storage and memory, then downloads on demand', async ({

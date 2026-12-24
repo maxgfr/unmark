@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // The six icon files the manifest and index.html have always referenced.
 //
-// They did not exist. `index.html` asked for `/unmark/favicon.svg` and
-// `/unmark/apple-touch-icon-180x180.png`, and the web manifest listed four
+// They did not exist. `index.html` asked for `/favicon.svg` and
+// `/apple-touch-icon-180x180.png`, and the web manifest listed four
 // `pwa-*.png` sizes — six URLs, six 404s in production, an install prompt with
 // no icon and a browser tab showing the default globe.
 //

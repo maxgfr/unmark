@@ -10,10 +10,11 @@ import { CSP } from './scripts/csp.mjs'
 // @ts-expect-error -- shared build plugin is plain ESM
 import { localWebLlm } from './scripts/local-webllm.mjs'
 
-// Project pages live under https://maxgfr.github.io/unmark/, so every asset URL
-// carries the prefix. Routing is tab state held in the URL hash, which keeps
-// deep links working without a 404 fallback.
-const BASE = '/unmark/'
+// Served at the root of its own domain, https://unmark.maxgfr.fr/. The deployment
+// passes the path from the Pages settings, so a fork without a domain still works
+// from its own folder. Routing is tab state held in the URL hash, which keeps deep
+// links working without a 404 fallback.
+const BASE = process.env['BASE'] ?? '/'
 
 // Package version describes the engine API; a build identifies the actual code shipped.
 const buildInfo = (() => {
