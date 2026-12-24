@@ -19,7 +19,7 @@ import { chromium } from 'playwright'
 // oxlint-disable no-await-in-loop
 
 const DIST = 'dist'
-const BASE = '/unmark/'
+const BASE = '/'
 const PORT = 4178
 
 const TYPES = {

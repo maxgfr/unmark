@@ -37,7 +37,7 @@ export const INERT_HOSTS = [
   ['openxmlformats.org', 'OOXML namespace URIs matched inside docProps parts'],
   ['oasis-open.org', 'ODF namespace URIs matched inside meta.xml'],
   ['c2pa.org', 'C2PA manifest namespace, matched when detecting provenance chunks'],
-  ['maxgfr.github.io', "the app's own canonical address in meta tags and the manifest"],
+  ['unmark.maxgfr.fr', "the app's own canonical address in meta tags and the manifest"],
   ['github.com', 'the "read the source" link in the footer — an anchor, not a request'],
   [
     'rolldown.rs',

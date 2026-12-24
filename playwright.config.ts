@@ -26,14 +26,14 @@ export default defineConfig({
   reporter: process.env['CI'] ? [['github'], ['list']] : [['list']],
 
   use: {
-    baseURL: `http://localhost:${PORT}/unmark/`,
+    baseURL: `http://localhost:${PORT}/`,
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
   },
 
   webServer: {
     command: `node tests/e2e/serve.mjs ${PORT}`,
-    url: `http://localhost:${PORT}/unmark/`,
+    url: `http://localhost:${PORT}/`,
     reuseExistingServer: !process.env['CI'],
     timeout: 60_000,
   },

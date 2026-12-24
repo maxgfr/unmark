@@ -43,7 +43,7 @@ test('the web manifest is served and names the icons it ships', async ({ request
     scope: string
   }
   expect(manifest.icons.length).toBeGreaterThanOrEqual(4)
-  expect(manifest.scope).toBe('/unmark/')
+  expect(manifest.scope).toBe('/')
 })
 
 /**

@@ -251,7 +251,7 @@ Persian word is orthography, not a watermark. Those are reported as
 corrupt real text — only reach for it when the user asked for exactly that.
 
 **It does not touch pixels.** Visible watermarks, generator badges and
-inpainting need a canvas. Point the user at <https://maxgfr.github.io/unmark/>,
+inpainting need a canvas. Point the user at <https://unmark.maxgfr.fr/>,
 which runs the same core plus the image pipeline, entirely in their browser.
 
 **It cannot promise a statistical watermark is gone.** No vendor detector is

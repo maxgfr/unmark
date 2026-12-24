@@ -146,7 +146,7 @@ FORMATS
   DOCX, PPTX, XLSX, ODT, EPUB — sniffed from the bytes, not the extension
 
 Visible watermarks in pixels — inpainting, generator badges — need a canvas and
-a GPU, so they live in the browser: https://maxgfr.github.io/unmark/
+a GPU, so they live in the browser: https://unmark.maxgfr.fr/
 Nothing is uploaded there either.
 `
 
